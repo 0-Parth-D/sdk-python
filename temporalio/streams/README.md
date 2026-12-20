@@ -51,6 +51,18 @@ To retry a call, pass the same input or a `dataclasses.replace` copy of it to th
 interceptor again. Both keep the request id, so the Store can skip a write that it
 already made when only its answer got lost.
 
+## Client and Activity appends
+
+- An append calls the Store at once, and the appends of a Producer wait for the Store
+  until it answers. A flush waits for the appends before it. It raises the first
+  failure among them that no flush raised, or returns the last offset.
+- To stop the wait, cancel the flush or give it an `rpc_timeout`. The SDK then drops
+  the pending appends of the Producer to the Stream, the newest first. A flush that
+  times out raises the drop, and a cancelled flush leaves it to the next flush.
+- The `rpc_timeout` of an append bounds its Store call. When it runs out, the SDK
+  drops that append and the later pending appends of the Producer to the Stream, the
+  newest first. The next flush raises the drop.
+
 ## Workflow calls
 
 - Appends are at-least-once. A Workflow Task retry can write its appends again, as a

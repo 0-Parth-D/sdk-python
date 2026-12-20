@@ -1,1 +1,1 @@
-Add an experimental Stream `flush`, and Stream appends from client and Activity code. Appends and flushes run after the outbound interceptors, and a flush reports the first refusal of its Producer that no flush reported.
+Add an experimental Stream `flush`, and Stream appends from client and Activity code. Appends and flushes run after the outbound interceptors. An append calls the Store at once, and a flush reports the first refusal of its Producer that no flush reported. Cancelling a flush drops the pending appends.

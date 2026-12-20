@@ -8,7 +8,7 @@ import functools
 import gc
 import pickle
 import random
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, assert_type, cast, get_args
@@ -49,6 +49,7 @@ from tests.helpers.streams import (
     loses_answer,
     raises,
     run_with_virtual_clock,
+    sets,
     wrapped,
 )
 
@@ -438,15 +439,22 @@ async def test_a_stream_hook_can_change_the_request_and_response() -> None:
     ]
 
 
-async def test_a_client_flush_waits_for_earlier_appends_and_raises_a_refusal_once() -> (
+async def test_a_client_append_calls_the_store_at_once_and_a_flush_reports_the_first_refusal() -> (
     None
 ):
-    store, writing = FaultStore(), Hold()
+    store, answered = FaultStore(), asyncio.Event()
     fenced = temporalio.streams.StreamError(
         "fenced",
         reason=temporalio.api.enums.v1.StreamErrorReason.STREAM_ERROR_REASON_FENCED,
     )
-    store.faults["append_records"].extend([writing, raises(fenced)])
+
+    async def slow_answer(call: Callable[[], Awaitable[Any]]) -> Any:
+        response = await call()
+        await answered.wait()
+        return response
+
+    third = asyncio.Event()
+    store.faults["append_records"].extend([slow_answer, raises(fenced), sets(third)])
     client = temporalio.client.Client(
         Mock(spec=temporalio.service.ServiceClient),
         stream_config=temporalio.streams.StreamConfig([store]),
@@ -456,50 +464,257 @@ async def test_a_client_flush_waits_for_earlier_appends_and_raises_a_refusal_onc
     stream.append(2)
     stream.append(3)
     flushing = asyncio.create_task(stream.flush())
-    await writing.started.wait()
-    # The held append is the only one in flight, and the flush waits behind it.
+    await third.wait()
+    # Each append reached the Store before the first one has its answer, and the
+    # flush waits for that answer.
     assert [type(request) for request in store.requests] == [
         proto.CreateStreamRequest,
-        proto.AppendRecordsRequest,
+        *[proto.AppendRecordsRequest] * 3,
     ]
     assert not flushing.done()
-    writing.release()
+    answered.set()
     with pytest.raises(temporalio.streams.StreamError) as raised:
         await flushing
     assert raised.value is fenced
-    # The next flush doesn't raise the refusal again.
+    # The refusal didn't stop the next append, and only one flush reports it.
     flushed = await stream.flush()
     records = (await stream.read_page()).records
-    assert [record.body for record in records] == [1]
+    assert [record.body for record in records] == [1, 3]
     assert flushed.last_offset == records[-1].offset
 
 
-async def test_a_producer_appends_again_only_after_a_flush_reports_its_refusal() -> (
+@dataclasses.dataclass
+class _ModelAppend:
+    seq: int
+    answer_at: float | None
+    """When the Store answers, or ``None`` for a Store call that hangs."""
+    timeout_at: float | None
+    """When the ``rpc_timeout`` of the append runs out, or ``None`` for none."""
+    refused: bool
+    result: Any = None
+    """``("ok", offset)``, or the kind of the failure."""
+
+
+@dataclasses.dataclass
+class _ModelFlush:
+    through: int
+    failure: Any
+    timeout_at: float | None
+    answer: Any = None
+
+
+def test_client_flushes_report_the_first_failure_and_drop_the_newest_append_first() -> (
     None
 ):
-    store = FaultStore()
-    fenced = temporalio.streams.StreamError(
-        "fenced",
-        reason=temporalio.api.enums.v1.StreamErrorReason.STREAM_ERROR_REASON_FENCED,
-    )
-    store.faults["append_records"].append(raises(fenced))
-    client = temporalio.client.Client(
-        Mock(spec=temporalio.service.ServiceClient),
-        stream_config=temporalio.streams.StreamConfig([store]),
-    )
-    stream = await client.create_stream(id="s", body_type=int)
-    stream.append(1)
-    stream.append(2)
-    stream.append(3, producer=_client_producer("other"))
-    with pytest.raises(temporalio.streams.StreamError) as raised:
-        await stream.flush()
-    assert raised.value is fenced
-    await _append_and_flush(stream, 4)
-    # Append 2 came after the refusal of its Producer, so no Store got it.
-    appends = [r for r in store.requests if isinstance(r, proto.AppendRecordsRequest)]
-    assert len(appends) == 3
-    records = (await stream.read_page()).records
-    assert [record.body for record in records] == [3, 4]
+    fenced = temporalio.api.enums.v1.StreamErrorReason.STREAM_ERROR_REASON_FENCED
+
+    def kind(err: temporalio.streams.StreamError) -> str:
+        if err.reason == fenced:
+            return "fenced"
+        for words, name in [
+            ("the AppendRecords call within its rpc_timeout", "append timeout"),
+            ("before a flush within its rpc_timeout", "flush timeout"),
+            ("A flush was cancelled", "dropped"),
+        ]:
+            if words in err.message:
+                return name
+        raise AssertionError(err.message)
+
+    async def script(rng: random.Random) -> None:
+        loop = asyncio.get_running_loop()
+        # Steps come at whole seconds plus ticks. Answers and timeouts of flushes and
+        # appends come a quarter, a half and three quarters later, so none coincide.
+        tick = 1 / 1024
+        delays: dict[int, tuple[float | None, bool]] = {}
+        store_calls: list[tuple[int, float]] = []
+        cancels: list[tuple[int, float]] = []
+
+        class PlannedStore(temporalio.testing.MemoryStreamStore):
+            async def append_records(
+                self,
+                request: proto.AppendRecordsRequest,
+                *,
+                request_id: str,
+                context: temporalio.streams.StreamStoreCallContext,
+            ) -> proto.AppendRecordsResponse:
+                seq = int.from_bytes(request.records[0].body.data[:2], "big")
+                store_calls.append((seq, loop.time()))
+                delay, refused = delays[seq]
+                # The write comes first, so the order is the order of the calls.
+                response = None
+                if delay is not None and not refused:
+                    response = await super().append_records(
+                        request, request_id=request_id, context=context
+                    )
+                try:
+                    await (
+                        loop.create_future() if delay is None else asyncio.sleep(delay)
+                    )
+                except asyncio.CancelledError:
+                    cancels.append((seq, loop.time()))
+                    raise
+                if response is None:
+                    raise temporalio.streams.StreamError("fenced", reason=fenced)
+                return response
+
+        store = PlannedStore()
+        client = temporalio.client.Client(
+            Mock(spec=temporalio.service.ServiceClient),
+            stream_config=temporalio.streams.StreamConfig([store]),
+        )
+        stream = await client.create_stream(id="s", body_type=bytes)
+
+        appends: list[_ModelAppend] = []
+        flushes: list[_ModelFlush] = []
+        written: list[int] = []
+        store_calls_expected: list[tuple[int, float]] = []
+        cancels_expected: list[tuple[int, float]] = []
+        model = SimpleNamespace(front=0, failure=None, last_offset=b"")
+
+        def pending() -> list[_ModelAppend]:
+            return [append for append in appends if append.result is None]
+
+        def waiting() -> list[_ModelFlush]:
+            return [flush for flush in flushes if flush.answer is None]
+
+        def answer_through(seq: int, now: float) -> None:
+            for flush in waiting():
+                if flush.through < seq:
+                    flush.answer = (flush.failure or ("ok", model.last_offset), now)
+
+        def fold(now: float) -> None:
+            while model.front < len(appends) and appends[model.front].result:
+                append = appends[model.front]
+                model.front += 1
+                answer_through(append.seq, now)
+                if append.result[0] == "ok":
+                    model.last_offset = append.result[1]
+                elif waiting():
+                    waiting()[0].failure = waiting()[0].failure or append.result
+                else:
+                    model.failure = model.failure or append.result
+            front = appends[model.front :]
+            answer_through(front[0].seq if front else len(appends) + 1, now)
+
+        def drop(failure: str, now: float, since: int = 1) -> None:
+            for append in reversed(pending()):
+                if append.seq >= since:
+                    append.result = (failure,)
+                    cancels_expected.append((append.seq, now))
+            fold(now)
+
+        def cancel(flush: _ModelFlush, now: float) -> None:
+            queue = waiting()
+            if flush not in queue:
+                return
+            flush.answer = (("cancelled",), now)
+            later = queue.index(flush) + 1
+            if flush.failure and later < len(queue):
+                queue[later].failure = flush.failure
+            elif flush.failure:
+                model.failure = flush.failure
+            drop("dropped", now)
+
+        def advance(to: float) -> None:
+            while True:
+                now = min(
+                    [
+                        *(a.answer_at for a in pending() if a.answer_at is not None),
+                        *(a.timeout_at for a in pending() if a.timeout_at is not None),
+                        *(f.timeout_at for f in waiting() if f.timeout_at is not None),
+                    ],
+                    default=float("inf"),
+                )
+                if now == float("inf") or now > to:
+                    return
+                for append in pending():
+                    if append.answer_at == now and append.refused:
+                        append.result = ("fenced",)
+                    elif append.answer_at == now:
+                        offset = written.index(append.seq) + 1
+                        append.result = ("ok", offset.to_bytes(8, "big"))
+                    elif append.timeout_at == now:
+                        drop("append timeout", now, append.seq)
+                for flush in waiting():
+                    if flush.timeout_at == now:
+                        drop("flush timeout", now)
+                fold(now)
+
+        async def flushed(timeout: float | None) -> tuple[Any, float]:
+            rpc_timeout = None if timeout is None else timedelta(seconds=timeout)
+            try:
+                flush = await stream.flush(rpc_timeout=rpc_timeout)
+                result: Any = ("ok", flush.last_offset or b"")
+            except temporalio.streams.StreamError as err:
+                result = (kind(err),)
+            except asyncio.CancelledError:
+                result = ("cancelled",)
+            return result, loop.time()
+
+        flush_tasks: list[asyncio.Task[tuple[Any, float]]] = []
+
+        def start_flush(timeout: float | None) -> None:
+            now = loop.time()
+            timeout_at = None if timeout is None else now + timeout
+            flushes.append(_ModelFlush(len(appends), model.failure, timeout_at))
+            model.failure = None
+            fold(now)
+            flush_tasks.append(asyncio.create_task(flushed(timeout)))
+
+        for _ in range(rng.randrange(60)):
+            now = loop.time()
+            advance(now)
+            [operation] = rng.choices(
+                ["append", "flush", "cancel", "wait"], [5, 2, 1, 2]
+            )
+            if operation == "wait":
+                await asyncio.sleep(rng.randrange(1, 4))
+                continue
+            if operation == "cancel" and flushes:
+                at = rng.randrange(len(flushes))
+                cancel(flushes[at], now)
+                flush_tasks[at].cancel()
+            elif operation == "flush":
+                start_flush(rng.choice([None, rng.randrange(1, 6) + 0.5]))
+            elif operation == "append":
+                seq = len(appends) + 1
+                delay = rng.choice([0.25, 1.25, 2.25, 3.25, 7.25, None])
+                refused = rng.random() < 0.15
+                timeout = rng.choice([None, None, rng.randrange(1, 6) + 0.75])
+                delays[seq] = (delay, refused)
+                appends.append(
+                    _ModelAppend(
+                        seq,
+                        None if delay is None else now + delay,
+                        None if timeout is None else now + timeout,
+                        refused,
+                    )
+                )
+                store_calls_expected.append((seq, now))
+                if delay is not None and not refused:
+                    written.append(seq)
+                stream.append(
+                    seq.to_bytes(2, "big") + bytes(rng.randrange(30)),
+                    rpc_timeout=None if timeout is None else timedelta(seconds=timeout),
+                )
+            await asyncio.sleep(tick)
+        advance(loop.time())
+        # A last flush times out after every answer, so it ends what still waits.
+        start_flush(100.5)
+        advance(float("inf"))
+        assert [await task for task in flush_tasks] == [f.answer for f in flushes]
+        assert store_calls == store_calls_expected
+        assert cancels == cancels_expected
+        page = await store.read_records(
+            proto.ReadRecordsRequest(stream_id="s"),
+            context=temporalio.streams.StreamStoreCallContext(),
+        )
+        bodies = [record.body.data[:2] for record in page.records]
+        assert bodies == [seq.to_bytes(2, "big") for seq in written]
+
+    for seed in range(60):
+        with failure_note(f"seed {seed}"):
+            run_with_virtual_clock(script(random.Random(seed)))
 
 
 async def test_a_client_flush_returns_the_last_offset_of_its_own_producer() -> None:
@@ -545,38 +760,38 @@ async def test_a_refusal_of_one_activity_never_fails_the_flush_of_another() -> N
 
 
 @pytest.mark.parametrize("ends", ["timeout", "cancel"])
-async def test_a_client_flush_that_ends_early_leaves_its_failure_to_the_next_flush(
+async def test_a_client_flush_that_gives_up_drops_the_pending_append(
     ends: str,
 ) -> None:
     store, writing = FaultStore(), Hold()
-    fenced = temporalio.streams.StreamError(
-        "fenced",
-        reason=temporalio.api.enums.v1.StreamErrorReason.STREAM_ERROR_REASON_FENCED,
-    )
-    store.faults["append_records"].extend([writing, raises(fenced)])
+    store.faults["append_records"].append(writing)
     client = temporalio.client.Client(
         Mock(spec=temporalio.service.ServiceClient),
         stream_config=temporalio.streams.StreamConfig([store]),
     )
     stream = await client.create_stream(id="s", body_type=int)
     stream.append(1)
-    stream.append(2)
     if ends == "timeout":
-        with pytest.raises(temporalio.streams.StreamError) as raised:
+        with pytest.raises(temporalio.streams.StreamError, match="rpc_timeout"):
             await asyncio.wait_for(
                 stream.flush(rpc_timeout=timedelta(milliseconds=50)), 5
             )
-        assert raised.value.reason == _UNAVAILABLE
     else:
         flushing = asyncio.create_task(stream.flush())
         await writing.started.wait()
         flushing.cancel()
         with pytest.raises(asyncio.CancelledError):
             await flushing
-    writing.release()
-    with pytest.raises(temporalio.streams.StreamError) as raised:
-        await stream.flush()
-    assert raised.value is fenced
+    await asyncio.wait_for(writing.cancelled.wait(), 5)
+    # The flush that timed out reported the drop. A cancelled one leaves it to the
+    # next flush.
+    if ends == "timeout":
+        assert (await stream.flush()).last_offset is None
+    else:
+        with pytest.raises(temporalio.streams.StreamError, match="was cancelled"):
+            await stream.flush()
+    await _append_and_flush(stream, 2)
+    assert [record.body for record in (await stream.read_page()).records] == [2]
 
 
 async def test_a_client_append_writes_the_records_as_they_were_at_the_call() -> None:
@@ -625,7 +840,7 @@ def test_client_appends_go_on_in_a_new_event_loop_and_report_what_the_old_one_le
             temporalio.nexus.system.stream_service.StreamRef[int](id="s")
         )
         stream.append(2)
-        # The old consumer's coroutine ends here, after a new consumer took over.
+        # The old Store call's coroutine ends here, after the new loop took over.
         gc.collect()
         if old_loop != "flushed":
             with pytest.raises(RuntimeError, match="stopped before the Store answered"):
@@ -644,12 +859,12 @@ def test_client_appends_go_on_in_a_new_event_loop_and_report_what_the_old_one_le
         # The end of asyncio.run cancels a write that it left in flight.
         asyncio.run(first())
     assert asyncio.run(asyncio.wait_for(second(), 5)) == (
-        [1, 2] if old_loop == "flushed" else [3]
+        [1, 2] if old_loop == "flushed" else [2, 3]
     )
 
 
 @pytest.mark.parametrize("writing", [False, True])
-async def test_client_appends_go_on_after_their_writer_task_is_cancelled(
+async def test_client_appends_go_on_after_their_task_is_cancelled(
     writing: bool,
 ) -> None:
     store, held = FaultStore(), Hold()
@@ -660,15 +875,15 @@ async def test_client_appends_go_on_after_their_writer_task_is_cancelled(
     )
     stream = await client.create_stream(id="s", body_type=int)
     stream.append(1)
-    [queue] = cast(Any, client._impl)._stream_appends._queues.values()
-    assert queue._consumer
+    [line] = cast(Any, client._impl)._stream_appends._lines.values()
     if writing:
         flushing = asyncio.create_task(stream.flush())
         await held.started.wait()
-        queue._consumer.cancel()
+        [call] = line._calls
+        call.task.cancel()
     else:
         # The task stops before its first step, so only the flush finds it stopped.
-        queue._consumer.cancel()
+        line._starter.cancel()
         flushing = asyncio.create_task(stream.flush())
         held.release()
     with pytest.raises(RuntimeError, match="stopped before the Store answered"):
@@ -693,9 +908,24 @@ async def test_a_store_that_cancels_its_own_append_fails_the_next_flush() -> Non
     assert [record.body for record in (await stream.read_page()).records] == [2]
 
 
-async def test_a_client_append_reaches_the_store_in_the_context_of_its_caller() -> None:
+async def test_a_client_append_runs_the_codec_and_the_store_in_the_context_of_its_caller() -> (
+    None
+):
     caller = contextvars.ContextVar[str]("caller")
     seen: list[str] = []
+    encoded: list[str] = []
+
+    class Codec(temporalio.converter.PayloadCodec):
+        async def encode(
+            self, payloads: Sequence[temporalio.api.common.v1.Payload]
+        ) -> list[temporalio.api.common.v1.Payload]:
+            encoded.append(caller.get())
+            return list(payloads)
+
+        async def decode(
+            self, payloads: Sequence[temporalio.api.common.v1.Payload]
+        ) -> list[temporalio.api.common.v1.Payload]:
+            return list(payloads)
 
     async def record(call: Callable[[], Awaitable[Any]]) -> Any:
         seen.append(caller.get())
@@ -705,6 +935,9 @@ async def test_a_client_append_reaches_the_store_in_the_context_of_its_caller() 
     store.faults["append_records"].extend([record, record])
     client = temporalio.client.Client(
         Mock(spec=temporalio.service.ServiceClient),
+        data_converter=dataclasses.replace(
+            temporalio.converter.DataConverter.default, payload_codec=Codec()
+        ),
         stream_config=temporalio.streams.StreamConfig([store]),
     )
     await client.create_stream(id="s", body_type=str)
@@ -717,93 +950,199 @@ async def test_a_client_append_reaches_the_store_in_the_context_of_its_caller() 
         await _append_and_flush(stream, name)
 
     await asyncio.gather(append("A"), append("B"))
+    assert encoded == ["A", "B"]
     assert seen == ["A", "B"]
 
 
 async def test_a_client_flush_cancelled_after_its_answer_leaves_the_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    queue = temporalio.client._stream_store._StreamAppends()
+    line = temporalio.client._stream_store._Line()
     fenced = temporalio.streams.StreamError(
         "fenced",
         reason=temporalio.api.enums.v1.StreamErrorReason.STREAM_ERROR_REASON_FENCED,
     )
 
+    async def encode() -> proto.AppendRecordsRequest:
+        return proto.AppendRecordsRequest()
+
     async def refused() -> proto.AppendRecordsResponse:
         raise fenced
 
-    queue.append(refused, b"producer")
-    flushing = asyncio.create_task(queue.flush(b"producer"))
-    answer = queue._answer
+    async def written() -> proto.AppendRecordsResponse:
+        return proto.AppendRecordsResponse()
 
-    def answer_then_cancel(step: Any) -> None:
-        answer(step)
+    timed_out = temporalio.streams.StreamError("timed out", reason=_UNAVAILABLE)
+    first, later, waiting = Hold(), Hold(), asyncio.Event()
+    line.append(encode, lambda _append: first(refused), None, timed_out)
+    flushing = asyncio.create_task(line.flush(None, timed_out))
+    answer = line._answer_before
+
+    def answer_then_cancel(seq: int) -> None:
+        answer(seq)
+        waiting.set()
         # The caller is cancelled after the answer, before it runs again.
-        flushing.cancel()
+        if not line._flushes:
+            flushing.cancel()
 
-    monkeypatch.setattr(queue, "_answer", answer_then_cancel)
+    monkeypatch.setattr(line, "_answer_before", answer_then_cancel)
+    await waiting.wait()
+    line.append(encode, lambda _append: later(written), None, timed_out)
+    await later.started.wait()
+    first.release()
     with pytest.raises(asyncio.CancelledError):
         await flushing
     monkeypatch.undo()
+    later.release()
     with pytest.raises(temporalio.streams.StreamError) as raised:
-        await queue.flush(b"producer")
+        await line.flush(None, timed_out)
     assert raised.value is fenced
+    # The flush had its answer, so it dropped no later append.
+    assert not later.cancelled.is_set()
 
 
-def _offset_writer(
-    offset: bytes,
-) -> temporalio.client._stream_store._Write:
-    async def write() -> proto.AppendRecordsResponse:
-        return proto.AppendRecordsResponse(last_offset=offset)
+def test_a_client_append_timeout_drops_the_later_pending_appends_newest_first() -> None:
+    async def script() -> None:
+        store, cancels = FaultStore(), []
 
-    return write
+        def unanswered(seq: int) -> Any:
+            async def fault(_call: Callable[[], Awaitable[Any]]) -> Any:
+                try:
+                    await asyncio.get_running_loop().create_future()
+                except asyncio.CancelledError:
+                    cancels.append(seq)
+                    raise
+
+            return fault
+
+        store.faults["append_records"].extend([unanswered(1), unanswered(2)])
+        client = temporalio.client.Client(
+            Mock(spec=temporalio.service.ServiceClient),
+            stream_config=temporalio.streams.StreamConfig([store]),
+        )
+        stream = await client.create_stream(id="s", body_type=int)
+        # The Store holds append 1 (an outage, say), and append 2 waits behind it.
+        stream.append(1, rpc_timeout=timedelta(seconds=1))
+        stream.append(2)
+        async with asyncio.timeout(10):
+            with pytest.raises(temporalio.streams.StreamError) as raised:
+                await stream.flush()
+        assert "the AppendRecords call within its rpc_timeout" in raised.value.message
+        assert cancels == [2, 1]
+
+    run_with_virtual_clock(script())
 
 
-async def test_a_stream_queue_bounds_the_producer_offsets_it_keeps(
+def test_the_timeout_of_a_dropped_append_leaves_a_later_append() -> None:
+    async def script() -> None:
+        async def slow_to_stop(_call: Callable[[], Awaitable[Any]]) -> Any:
+            # The Store takes 1.5 s to stop, as one that waits for an aborted RPC would.
+            try:
+                await asyncio.get_running_loop().create_future()
+            except asyncio.CancelledError:
+                await asyncio.sleep(1.5)
+                raise
+
+        later = Hold()
+        store = FaultStore()
+        store.faults["append_records"].extend([slow_to_stop, later])
+        client = temporalio.client.Client(
+            Mock(spec=temporalio.service.ServiceClient),
+            stream_config=temporalio.streams.StreamConfig([store]),
+        )
+        stream = await client.create_stream(id="s", body_type=int)
+        stream.append(1, rpc_timeout=timedelta(seconds=2))
+        with pytest.raises(temporalio.streams.StreamError):
+            await stream.flush(rpc_timeout=timedelta(seconds=1))
+        stream.append(2)
+        await later.started.wait()
+        # The timer of append 1 fires at 2 s, while the Store holds append 2.
+        await asyncio.sleep(2)
+        later.release()
+        await stream.flush()
+        assert [record.body for record in (await stream.read_page()).records] == [2]
+
+    run_with_virtual_clock(script())
+
+
+def test_a_client_append_dropped_before_or_during_its_codec_skips_the_store() -> None:
+    async def script() -> None:
+        encoded: list[bytes] = []
+        in_codec, gate = asyncio.Event(), asyncio.Event()
+
+        class GateCodec(temporalio.converter.PayloadCodec):
+            async def encode(
+                self, payloads: Sequence[temporalio.api.common.v1.Payload]
+            ) -> list[temporalio.api.common.v1.Payload]:
+                encoded.extend(payload.data for payload in payloads)
+                if len(encoded) == 2:
+                    in_codec.set()
+                    await gate.wait()
+                return list(payloads)
+
+            async def decode(
+                self, payloads: Sequence[temporalio.api.common.v1.Payload]
+            ) -> list[temporalio.api.common.v1.Payload]:
+                return list(payloads)
+
+        store = FaultStore()
+        store.faults["append_records"].append(Hold())
+        client = temporalio.client.Client(
+            Mock(spec=temporalio.service.ServiceClient),
+            data_converter=dataclasses.replace(
+                temporalio.converter.DataConverter.default, payload_codec=GateCodec()
+            ),
+            stream_config=temporalio.streams.StreamConfig([store]),
+        )
+        stream = await client.create_stream(id="s", body_type=int)
+        # The Store holds append 1, the codec holds append 2, and append 3 waits for
+        # the codec. The flush that times out drops all three.
+        for body in [1, 2, 3]:
+            stream.append(body)
+        await in_codec.wait()
+        with pytest.raises(temporalio.streams.StreamError, match="rpc_timeout"):
+            await stream.flush(rpc_timeout=timedelta(seconds=1))
+        gate.set()
+        await _append_and_flush(stream, 4)
+        assert encoded == [b"1", b"2", b"4"]
+        appends = [
+            r for r in store.requests if isinstance(r, proto.AppendRecordsRequest)
+        ]
+        assert [r.records[0].body.data for r in appends] == [b"1", b"4"]
+
+    run_with_virtual_clock(script())
+
+
+async def test_a_client_keeps_a_bounded_number_of_idle_append_lines(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(temporalio.client._stream_store, "_MAX_PRODUCER_OFFSETS", 4)
-    queue = temporalio.client._stream_store._StreamAppends()
-    # Each Producer appends once and flushes, so none stays in flight. An Activity
-    # attempt is its own Producer, so this is the growth the cap has to hold back.
-    for i in range(7):
-        producer = f"p{i}".encode()
-        queue.append(_offset_writer(producer), producer)
-        assert (await queue.flush(producer)).last_offset == producer
-    assert len(queue._last_offsets) == 4
-    # The newest Producers are kept, so a flush with no new append returns the offset.
-    assert (await queue.flush(b"p6")).last_offset == b"p6"
+    monkeypatch.setattr(temporalio.client._stream_store, "_MAX_LINES", 4)
+    store, held = FaultStore(), Hold()
+    store.faults["append_records"].append(held)
+    client = temporalio.client.Client(
+        Mock(spec=temporalio.service.ServiceClient),
+        stream_config=temporalio.streams.StreamConfig([store]),
+    )
+    stream = await client.create_stream(id="s", body_type=int)
+    stream.append(0, producer=_client_producer("held"))
+    await held.started.wait()
+    # Each Activity attempt is its own Producer, so this is the growth the cap holds
+    # back. A line with a pending append stays.
+    for i in range(1, 8):
+        stream.append(i, producer=_client_producer(f"p{i}"))
+        await stream.flush(producer=_client_producer(f"p{i}"))
+    lines = cast(Any, client._impl)._stream_appends._lines
+    assert len(lines) == 4
+    held.release()
+    flushed = await stream.flush(producer=_client_producer("held"))
+    records = (await stream.read_page()).records
+    assert flushed.last_offset == records[-1].offset
+    # The newest lines are kept, so a flush with no new append returns the offset.
+    flushed = await stream.flush(producer=_client_producer("p7"))
+    assert flushed.last_offset == records[-2].offset
     # The oldest were dropped, so their flush with no new append is empty.
-    assert (await queue.flush(b"p0")).last_offset == b""
-
-
-async def test_a_stream_queue_keeps_an_in_flight_producer_offset(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(temporalio.client._stream_store, "_MAX_PRODUCER_OFFSETS", 1)
-    queue = temporalio.client._stream_store._StreamAppends()
-    # The first Producer's flush is still queued when the second's write pushes the
-    # cap over, so its offset can't be dropped before its own flush reads it.
-    queue.append(_offset_writer(b"A"), b"A")
-    queue.append(_offset_writer(b"B"), b"B")
-    a = asyncio.ensure_future(queue.flush(b"A"))
-    b = asyncio.ensure_future(queue.flush(b"B"))
-    assert (await a).last_offset == b"A"
-    assert (await b).last_offset == b"B"
-
-
-def test_client_append_queues_stay_bounded_across_many_streams(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(temporalio.client._stream_store, "_MAX_ACTIVE_STREAMS", 8)
-    appends = temporalio.client._stream_store._ClientStreamAppends(Mock())
-    store = Mock()
-    store.name.return_value = "store"
-    # A queue with nothing pending is idle, so touching many Streams keeps a bounded
-    # number of queues rather than one for every Stream ever seen.
-    for i in range(20):
-        appends._queue(store, f"s{i}")
-    assert len(appends._queues) == 8
+    flushed = await stream.flush(producer=_client_producer("p1"))
+    assert flushed.last_offset is None
 
 
 def test_client_appends_to_a_stream_refuse_a_second_open_event_loop() -> None:
