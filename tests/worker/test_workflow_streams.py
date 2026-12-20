@@ -2,7 +2,8 @@
 
 import asyncio
 import dataclasses
-from collections.abc import Sequence
+import random
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -72,10 +73,12 @@ from temporalio.worker._workflow import _CommandAwareDataConverter
 from temporalio.worker._workflow_instance import (
     _WorkflowInstanceImpl,
 )
+from temporalio.worker._workflow_streams import _HAND_OFF_APPENDS, _HAND_OFF_BYTES
 from tests.helpers.streams import (
     CodecCall,
     ContextCodec,
     core_failure,
+    failure_note,
     wrapped,
 )
 from tests.test_extstore import InMemoryTestDriver
@@ -95,6 +98,7 @@ def _new_instance(
         type[temporalio.worker.WorkflowInboundInterceptor]
     ] = (),
     failure_exception_types: Sequence[type[BaseException]] = (),
+    submit_stream_commands: Callable[[Sequence[WorkflowCommand]], None] | None = None,
 ) -> _WorkflowInstanceImpl:
     defn = workflow._Definition.must_from_class(workflow_class)
     start_time = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -137,6 +141,7 @@ def _new_instance(
             last_completion_result=temporalio.api.common.v1.Payloads(),
             last_failure=None,
             stream_config=stream_config,
+            submit_stream_commands=submit_stream_commands,
         )
     )
     assert isinstance(instance, _WorkflowInstanceImpl)
@@ -709,6 +714,117 @@ async def test_a_run_that_ends_while_a_refusal_waits_fails_the_workflow_task() -
     # Core counted the refusal as reported, so a completed run would lose it.
     assert completion.HasField("failed")
     assert completion.failed.failure.message.startswith("StreamAppendRefused: ")
+
+
+class _HandOff:
+    phases: list[list[tuple[str, int]]] = []
+
+
+@workflow.defn
+class _HandOffWorkflow:
+    @workflow.run
+    async def run(self) -> None:
+        stream = temporalio.streams.workflow.get_stream(ModelRef[bytes](id="s"))
+        flushes: list[asyncio.Future[Any]] = []
+        for phase in _HandOff.phases:
+            for operation, size in phase:
+                if operation == "append":
+                    stream.append(bytes(size))
+                elif operation == "memo":
+                    workflow.upsert_memo({"size": size})
+                else:
+                    flushes.append(asyncio.ensure_future(stream.flush()))
+                    # The flush adds its command in its first step.
+                    await asyncio.sleep(0)
+            await workflow.sleep(1)
+
+
+@pytest.mark.parametrize("replaying", [False, True])
+async def test_an_activation_hands_its_stream_commands_to_core_at_each_threshold(
+    replaying: bool,
+) -> None:
+    to_payload = temporalio.converter.PayloadConverter.default.to_payload
+    names = {
+        "append": "append_to_stream",
+        "flush": "flush_stream",
+        "memo": "modify_workflow_properties",
+    }
+    for seed in range(20):
+        with failure_note(f"seed {seed}"):
+            rng = random.Random(seed)
+            # Small bodies reach the threshold of appends first, and large ones the
+            # threshold of bytes.
+            largest = rng.choice([64, _HAND_OFF_BYTES // 16])
+            _HandOff.phases = [
+                [
+                    rng.choice(
+                        [("append", rng.randrange(largest))] * 6
+                        + [("flush", 0), ("memo", i)]
+                    )
+                    for i in range(rng.randrange(3 * _HAND_OFF_APPENDS))
+                ]
+                for _ in range(2)
+            ]
+            handed: list[list[WorkflowCommand]] = []
+            instance = _new_instance(
+                _HandOffWorkflow,
+                temporalio.streams.StreamConfig([MemoryStreamStore()]),
+                submit_stream_commands=lambda commands: handed.append(list(commands)),
+            )
+            jobs = [WorkflowActivationJob(initialize_workflow=InitializeWorkflow())]
+            for timer, phase in enumerate(_HandOff.phases, 1):
+                completion = await _activate(instance, *jobs, replaying=replaying)
+                jobs = [WorkflowActivationJob(fire_timer=FireTimer(seq=timer))]
+                # Each activation counts from zero.
+                steps: list[list[str]] = [[]]
+                appends = size = 0
+                for operation, body in phase:
+                    steps[-1].append(names[operation])
+                    if operation != "append" or replaying:
+                        continue
+                    appends += 1
+                    size += to_payload(bytes(body)).ByteSize()
+                    if appends >= _HAND_OFF_APPENDS or size >= _HAND_OFF_BYTES:
+                        steps.append([])
+                        appends = size = 0
+                *handed_off, rest = steps
+                memo = names["memo"]
+                # Core gets each Stream command once, in call order, and the completion
+                # keeps each other command.
+                assert [
+                    [str(command.WhichOneof("variant")) for command in commands]
+                    for commands in handed
+                ] == [[kind for kind in step if kind != memo] for step in handed_off]
+                assert [
+                    str(command.WhichOneof("variant"))
+                    for command in completion.successful.commands
+                ] == [
+                    *(kind for step in handed_off for kind in step if kind == memo),
+                    *rest,
+                    "start_timer",
+                ]
+                handed.clear()
+
+
+async def test_appends_that_reach_1_mib_exactly_hand_off_at_the_last_one() -> None:
+    # A body of this size makes a Payload of 256 KiB.
+    body = 262114
+    payload = temporalio.converter.PayloadConverter.default.to_payload(bytes(body))
+    assert payload.ByteSize() * 4 == _HAND_OFF_BYTES
+    _HandOff.phases = [[("append", body)] * 4 + [("append", 0)]]
+    handed: list[list[WorkflowCommand]] = []
+    instance = _new_instance(
+        _HandOffWorkflow,
+        temporalio.streams.StreamConfig([MemoryStreamStore()]),
+        submit_stream_commands=lambda commands: handed.append(list(commands)),
+    )
+    completion = await _activate(
+        instance, WorkflowActivationJob(initialize_workflow=InitializeWorkflow())
+    )
+    assert [len(commands) for commands in handed] == [4]
+    assert [
+        command.WhichOneof("variant") for command in completion.successful.commands
+    ] == ["append_to_stream", "start_timer"]
 
 
 @workflow.defn

@@ -2,12 +2,16 @@
 
 import asyncio
 import dataclasses
+import threading
 from collections.abc import Sequence
 from datetime import timedelta
 from typing import Any
 
 import pytest
 
+import temporalio.api.common.v1
+import temporalio.bridge.worker
+import temporalio.nexus.system
 import temporalio.streams
 import temporalio.streams.workflow
 from temporalio import activity, workflow
@@ -23,7 +27,12 @@ from temporalio.api.taskqueue.v1 import TaskQueue
 from temporalio.api.workflowservice.v1 import DescribeTaskQueueRequest
 from temporalio.client import Client
 from temporalio.common import RetryPolicy
-from temporalio.converter import DataConverter
+from temporalio.converter import (
+    DataConverter,
+    ExternalStorage,
+    PayloadCodec,
+    StorageDriverWorkflowInfo,
+)
 from temporalio.exceptions import ApplicationError
 from temporalio.nexus.system.stream_service import (
     ProducerKindLocalActivity,
@@ -38,6 +47,7 @@ from temporalio.worker import (
     Replayer,
     Worker,
 )
+from temporalio.worker._workflow_streams import _HAND_OFF_APPENDS, _HAND_OFF_BYTES
 from tests.helpers import new_worker
 from tests.helpers.streams import (
     CodecCall,
@@ -53,6 +63,7 @@ from tests.helpers.streams import (
     sets,
     stream_client,
 )
+from tests.test_extstore import InMemoryTestDriver
 
 
 async def _answers(
@@ -224,6 +235,239 @@ async def test_the_workflow_store_configs_of_the_config_reach_core(
         StreamErrorReason.STREAM_ERROR_REASON_STORE_UNAVAILABLE,
     )
     assert "has been the oldest for 200ms" in message
+
+
+def _hand_offs(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Return a list that gets the command count of each hand-off to Core."""
+    handed: list[int] = []
+    submit = temporalio.bridge.worker.Worker.submit_stream_commands
+
+    def counting(self: Any, run_id: str, commands: Sequence[Any]) -> None:
+        handed.append(len(commands))
+        submit(self, run_id, commands)
+
+    monkeypatch.setattr(
+        temporalio.bridge.worker.Worker, "submit_stream_commands", counting
+    )
+    return handed
+
+
+@workflow.defn
+class _LongAppendWorkflow:
+    @workflow.run
+    async def run(self, stream_id: str, appends: int) -> None:
+        stream = temporalio.streams.workflow.get_stream(StreamRef[int](id=stream_id))
+        for body in range(appends):
+            stream.append(body)
+        await stream.flush()
+
+
+async def test_a_long_series_of_appends_goes_to_core_in_hand_offs_and_replays(
+    client: Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    handed = _hand_offs(monkeypatch)
+    client = stream_client(client, FaultStore())
+    await client.create_stream(id="long", body_type=int)
+    appends = 3 * _HAND_OFF_APPENDS + 5
+    await run(client, RunOptions(_LongAppendWorkflow, ["long", appends], replay=True))
+    assert handed == [_HAND_OFF_APPENDS] * 3
+    page = await client.get_stream(StreamRef[int](id="long")).read_page(
+        max_records=appends
+    )
+    assert [record.body for record in page.records] == list(range(appends))
+
+
+class _FirstHandOffSlowCodec(PayloadCodec):
+    """Yields to the event loop many times for the body ``0``, as a remote codec
+    would, so the first hand-off takes longer to encode than the next one."""
+
+    async def encode(
+        self, payloads: Sequence[temporalio.api.common.v1.Payload]
+    ) -> list[temporalio.api.common.v1.Payload]:
+        if any(payload.data == b"0" for payload in payloads):
+            for _ in range(5000):
+                await asyncio.sleep(0)
+        return list(payloads)
+
+    async def decode(
+        self, payloads: Sequence[temporalio.api.common.v1.Payload]
+    ) -> list[temporalio.api.common.v1.Payload]:
+        return list(payloads)
+
+
+async def test_a_slow_codec_keeps_the_hand_offs_in_order_before_the_completion(
+    client: Client,
+) -> None:
+    config = client.config()
+    config["data_converter"] = dataclasses.replace(
+        DataConverter.default, payload_codec=_FirstHandOffSlowCodec()
+    )
+    client = stream_client(Client(**config), FaultStore())
+    await client.create_stream(id="codec", body_type=int)
+    appends = 2 * _HAND_OFF_APPENDS + 40
+    await run(client, RunOptions(_LongAppendWorkflow, ["codec", appends], replay=True))
+    page = await client.get_stream(StreamRef[int](id="codec")).read_page(
+        max_records=appends
+    )
+    assert [record.body for record in page.records] == list(range(appends))
+
+
+@workflow.defn
+class _LargeAppendsWorkflow:
+    @workflow.run
+    async def run(self, stream_id: str, size: int) -> None:
+        stream = temporalio.streams.workflow.get_stream(StreamRef[str](id=stream_id))
+        for body in ("a", "b"):
+            stream.append(body * size)
+        await stream.flush()
+
+
+async def test_the_uploads_of_a_hand_off_count_in_the_metrics_of_its_activation(
+    client: Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = client.config()
+    config["data_converter"] = dataclasses.replace(
+        DataConverter.default,
+        external_storage=ExternalStorage(drivers=[InMemoryTestDriver()]),
+    )
+    client = stream_client(Client(**config), FaultStore())
+    # No Stream operation declares a storage target, so the test gives one to each.
+    monkeypatch.setattr(
+        temporalio.nexus.system,
+        "_get_storage_target",
+        lambda *_: StorageDriverWorkflowInfo(namespace=client.namespace),
+    )
+    completions: list[Any] = []
+    complete = temporalio.bridge.worker.Worker.complete_workflow_activation
+
+    async def capturing(self: Any, completion: Any) -> None:
+        completions.append(completion)
+        await complete(self, completion)
+
+    monkeypatch.setattr(
+        temporalio.bridge.worker.Worker, "complete_workflow_activation", capturing
+    )
+    await client.create_stream(id="uploads", body_type=str)
+    # Two bodies cross the byte threshold of a hand-off, and each goes to storage.
+    size = _HAND_OFF_BYTES // 2 + 1
+    await run(client, RunOptions(_LargeAppendsWorkflow, ["uploads", size]))
+    first = next(c for c in completions if c.HasField("payload_upload_metrics"))
+    assert first.payload_upload_metrics.payload_count == 2
+
+
+_unblock = threading.Event()
+
+
+@workflow.defn(sandboxed=False)
+class _LateHandOffWorkflow:
+    @workflow.run
+    async def run(self, stream_id: str) -> None:
+        if _unblock.is_set():
+            return
+        try:
+            # The thread takes the deadlock interrupt only after the wait, so this
+            # finally runs after the Workflow Task failed.
+            _unblock.wait()
+        finally:
+            stream = temporalio.streams.workflow.get_stream(
+                StreamRef[int](id=stream_id)
+            )
+            for body in range(_HAND_OFF_APPENDS):
+                stream.append(body)
+
+
+async def test_a_hand_off_after_a_deadlock_never_reaches_core(
+    client: Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    handed = _hand_offs(monkeypatch)
+    complete = temporalio.bridge.worker.Worker.complete_workflow_activation
+
+    async def unblocking(self: Any, completion: Any) -> None:
+        await complete(self, completion)
+        # Core has the failed task, so a later hand-off is late.
+        if "deadlock" in completion.failed.failure.message:
+            _unblock.set()
+
+    monkeypatch.setattr(
+        temporalio.bridge.worker.Worker, "complete_workflow_activation", unblocking
+    )
+    client = stream_client(client, FaultStore())
+    await client.create_stream(id="late", body_type=int)
+    _unblock.clear()
+    try:
+        await run(client, RunOptions(_LateHandOffWorkflow, ["late"]))
+    finally:
+        # Free the Workflow thread if the test fails before the deadlock.
+        _unblock.set()
+    assert handed == []
+
+
+class _FailingCodec(PayloadCodec):
+    """Fails to encode the body ``0``."""
+
+    async def encode(
+        self, payloads: Sequence[temporalio.api.common.v1.Payload]
+    ) -> list[temporalio.api.common.v1.Payload]:
+        if any(payload.data == b"0" for payload in payloads):
+            raise RuntimeError("The codec failed")
+        return list(payloads)
+
+    async def decode(
+        self, payloads: Sequence[temporalio.api.common.v1.Payload]
+    ) -> list[temporalio.api.common.v1.Payload]:
+        return list(payloads)
+
+
+_failed = threading.Event()
+
+
+@workflow.defn(sandboxed=False)
+class _FailingHandOffWorkflow:
+    @workflow.run
+    async def run(self, stream_id: str, appends: int, raises: bool) -> None:
+        if _failed.is_set():
+            return
+        stream = temporalio.streams.workflow.get_stream(StreamRef[int](id=stream_id))
+        for body in range(appends):
+            stream.append(body)
+        if raises:
+            raise RuntimeError("The Workflow failed")
+
+
+@pytest.mark.parametrize("raises", [True, False])
+async def test_a_failed_hand_off_fails_the_workflow_task_and_keeps_an_earlier_failure(
+    client: Client, monkeypatch: pytest.MonkeyPatch, raises: bool
+) -> None:
+    failures: list[str] = []
+    complete = temporalio.bridge.worker.Worker.complete_workflow_activation
+
+    async def capturing(self: Any, completion: Any) -> None:
+        if completion.HasField("failed"):
+            failures.append(completion.failed.failure.message)
+        await complete(self, completion)
+        # The next attempt of the Workflow Task succeeds.
+        if failures:
+            _failed.set()
+
+    monkeypatch.setattr(
+        temporalio.bridge.worker.Worker, "complete_workflow_activation", capturing
+    )
+    config = client.config()
+    config["data_converter"] = dataclasses.replace(
+        DataConverter.default, payload_codec=_FailingCodec()
+    )
+    client = stream_client(Client(**config), FaultStore())
+    await client.create_stream(id="failed", body_type=int)
+    _failed.clear()
+    await run(
+        client,
+        RunOptions(_FailingHandOffWorkflow, ["failed", _HAND_OFF_APPENDS, raises]),
+    )
+    if raises:
+        # The failure of the activation came first, so it stays.
+        assert failures == ["The Workflow failed"]
+    else:
+        assert failures == ["Failed encoding completion: The codec failed"]
 
 
 async def test_local_activity_producers_survive_timer_retries_and_worker_restart(

@@ -23,7 +23,9 @@ keep that Store.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+import concurrent.futures
+import threading
+from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any, TypeVar
 
 import google.protobuf.json_format
@@ -34,8 +36,10 @@ import temporalio.api.sdk.v1 as sdk
 import temporalio.api.stream.v1
 import temporalio.api.streamservice.v1 as proto
 import temporalio.bridge.proto.workflow_activation
+import temporalio.bridge.proto.workflow_commands
 import temporalio.bridge.streams
 import temporalio.common
+import temporalio.converter._extstore
 import temporalio.exceptions
 import temporalio.streams
 import temporalio.workflow
@@ -59,6 +63,15 @@ if TYPE_CHECKING:
 
 _STORE_CALL_ACTIVITY = "__temporal_stream_store_call"
 
+_HAND_OFF_APPENDS = 256
+"""Appends that one activation holds before it hands its Stream commands to Core."""
+
+_HAND_OFF_BYTES = 1024 * 1024
+"""Bytes of Record bodies that one activation holds before it hands its Stream
+commands to Core."""
+
+_STREAM_COMMANDS = ("append_to_stream", "flush_stream")
+
 _T = TypeVar("_T")
 
 _Stream = tuple[str, str]
@@ -75,13 +88,22 @@ class _WorkflowStreams:  # pyright: ignore[reportUnusedClass]
         self,
         instance: _WorkflowInstanceImpl,
         stream_config: temporalio.streams.StreamConfig | None,
+        submit: Callable[
+            [Sequence[temporalio.bridge.proto.workflow_commands.WorkflowCommand]], None
+        ]
+        | None,
     ) -> None:
         self._instance = instance
         self._stream_config = stream_config
+        self._submit = submit
         self._flushes: dict[int, tuple[_Stream, asyncio.Future[StreamFlushed]]] = {}
         # The first refusal of each Stream that no caller got yet, with the seq of its
         # flush.
         self._refusals: dict[_Stream, tuple[int, BaseException]] = {}
+        # The completion whose appends the counts below hold back.
+        self._held_in: object = None
+        self._held_appends = 0
+        self._held_bytes = 0
 
     def append(self, request: models.AppendRecordsRequest[Any]) -> None:
         """Add the command of an append. Core writes it in command order with the
@@ -103,6 +125,36 @@ class _WorkflowStreams:  # pyright: ignore[reportUnusedClass]
         # Core checks the Store of a command on replay.
         append.stream.id, append.stream.store = request.stream_ref.id, store.name()
         append.bodies.extend(record.body for record in message.records)
+        self._hold(sum(body.ByteSize() for body in append.bodies))
+
+    def _hold(self, size: int) -> None:
+        """Count an append that waits for the completion. At a threshold, hand the
+        Stream commands of the activation so far to Core, so that the Store gets the
+        appends of a long series that has no await.
+        """
+        completion = self._instance._current_completion
+        if completion is not self._held_in:
+            self._held_in, self._held_appends, self._held_bytes = completion, 0, 0
+        self._held_appends += 1
+        self._held_bytes += size
+        if (
+            self._held_appends < _HAND_OFF_APPENDS
+            and self._held_bytes < _HAND_OFF_BYTES
+        ):
+            return
+        self._held_appends = self._held_bytes = 0
+        # Core holds the appends of a replay until it ends, so a replay hands off none.
+        if self._submit is None or self._instance._is_replaying:
+            return
+        commands = completion.successful.commands
+        handed: list[temporalio.bridge.proto.workflow_commands.WorkflowCommand] = []
+        # Core gets each command once, so the completion keeps only the others.
+        for at in reversed(range(len(commands))):
+            if commands[at].WhichOneof("variant") in _STREAM_COMMANDS:
+                handed.append(commands[at])
+                del commands[at]
+        handed.reverse()
+        self._submit(handed)
 
     async def flush(
         self, request: models.FlushStreamRequest[Any]
@@ -305,6 +357,72 @@ class _WorkflowStreams:  # pyright: ignore[reportUnusedClass]
                     f"call: {err.__cause__ or err}"
                 ) from err
             raise error from err
+
+
+class _StreamCommandSender:  # pyright: ignore[reportUnusedClass]
+    """Hands the Stream commands of a running activation to Core, in the order that
+    Workflow code issued them.
+
+    Workflow code calls it on its own thread. The codec runs on the Worker's event
+    loop, so ``send`` encodes and submits the commands there, after the hand-off
+    before it. It returns the metrics of the uploads to external storage.
+    """
+
+    def __init__(
+        self,
+        send: Callable[
+            [Sequence[temporalio.bridge.proto.workflow_commands.WorkflowCommand]],
+            Awaitable[temporalio.converter._extstore.StorageOperationMetrics],
+        ],
+    ) -> None:
+        self._send = send
+        self._loop = asyncio.get_running_loop()
+        self._last: concurrent.futures.Future[None] | None = None
+        self._uploads = temporalio.converter._extstore.StorageOperationMetrics()
+        # Workflow code hands off on its own thread, while the loop closes the sender.
+        self._lock = threading.Lock()
+        self._closed = False
+
+    def __call__(
+        self,
+        commands: Sequence[temporalio.bridge.proto.workflow_commands.WorkflowCommand],
+    ) -> None:
+        with self._lock:
+            if not self._closed:
+                self._last = asyncio.run_coroutine_threadsafe(
+                    self._after(self._last, commands), self._loop
+                )
+
+    async def _after(
+        self,
+        previous: concurrent.futures.Future[None] | None,
+        commands: Sequence[temporalio.bridge.proto.workflow_commands.WorkflowCommand],
+    ) -> None:
+        if previous is not None:
+            await asyncio.wrap_future(previous)
+        self._uploads.merge(await self._send(commands))
+
+    async def sent(self) -> temporalio.converter._extstore.StorageOperationMetrics:
+        """Wait until Core has each hand-off of the activation, and return the metrics
+        of their uploads. Raise the error of a hand-off that failed. The completion
+        must reach Core after them.
+        """
+        last, self._last = self._last, None
+        if last is not None:
+            await asyncio.wrap_future(last)
+        uploads, self._uploads = (
+            self._uploads,
+            temporalio.converter._extstore.StorageOperationMetrics(),
+        )
+        return uploads
+
+    def close(self) -> None:
+        """Drop each later hand-off. A deadlocked activation runs on after its Workflow
+        Task failed, and Core would take its hand-offs as commands of the next
+        Workflow Task of the run.
+        """
+        with self._lock:
+            self._closed = True
 
 
 async def _wait(result: asyncio.Future[_T]) -> _T:

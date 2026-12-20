@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import dataclasses
+import functools
 import logging
 import os
 import sys
@@ -18,6 +19,7 @@ import temporalio.api.common.v1
 import temporalio.api.enums.v1
 import temporalio.bridge.proto.common
 import temporalio.bridge.proto.workflow_activation
+import temporalio.bridge.proto.workflow_commands
 import temporalio.bridge.proto.workflow_completion
 import temporalio.bridge.runtime
 import temporalio.bridge.worker
@@ -53,6 +55,7 @@ from ._workflow_instance import (
     WorkflowRunner,
     _WorkflowExternFunctions,
 )
+from ._workflow_streams import _StreamCommandSender
 
 logger = logging.getLogger(__name__)
 
@@ -444,8 +447,13 @@ class _WorkflowWorker:  # type:ignore[reportUnusedClass]
                 )
             if not workflow:
                 assert init_job
+                stream_commands = _StreamCommandSender(
+                    functools.partial(self._submit_stream_commands, act.run_id)
+                )
                 workflow = _RunningWorkflow(
-                    self._create_workflow_instance(act, init_job), workflow_id
+                    self._create_workflow_instance(act, init_job, stream_commands),
+                    workflow_id,
+                    stream_commands,
                 )
                 self._running_workflows[act.run_id] = workflow
 
@@ -474,6 +482,8 @@ class _WorkflowWorker:  # type:ignore[reportUnusedClass]
                     raise
 
                 if not completed:
+                    if workflow.stream_commands:
+                        workflow.stream_commands.close()
                     # Cancel only work the executor hasn't started. If it has
                     # started, keep its wrapper awaitable for safe eviction.
 
@@ -536,13 +546,26 @@ class _WorkflowWorker:  # type:ignore[reportUnusedClass]
 
         upload_metrics = temporalio.converter._extstore.StorageOperationMetrics()
         try:
-            upload_metrics = await temporalio.bridge.worker.encode_completion(
-                completion,
-                data_converter,
-                encode_headers=self._encode_headers,
-                storage_concurrency_limit=self._max_workflow_task_external_storage_concurrency,
-                context_free_data_converter=self._data_converter,
-                namespace=self._namespace,
+            if workflow and workflow.stream_commands:
+                try:
+                    upload_metrics = await workflow.stream_commands.sent()
+                except Exception:
+                    # Keep the failure of the activation, which came first.
+                    if not completion.HasField("failed"):
+                        raise
+                    logger.exception(
+                        "Failed handing Stream commands to Core on workflow with run ID %s",
+                        act.run_id,
+                    )
+            upload_metrics.merge(
+                await temporalio.bridge.worker.encode_completion(
+                    completion,
+                    data_converter,
+                    encode_headers=self._encode_headers,
+                    storage_concurrency_limit=self._max_workflow_task_external_storage_concurrency,
+                    context_free_data_converter=self._data_converter,
+                    namespace=self._namespace,
+                )
             )
         except Exception as err:
             logger.exception(
@@ -585,6 +608,31 @@ class _WorkflowWorker:  # type:ignore[reportUnusedClass]
             logger.exception(
                 "Failed completing activation on workflow with run ID %s", act.run_id
             )
+
+    async def _submit_stream_commands(
+        self,
+        run_id: str,
+        commands: Sequence[temporalio.bridge.proto.workflow_commands.WorkflowCommand],
+    ) -> temporalio.converter._extstore.StorageOperationMetrics:
+        # The commands go through the codec as in the completion that they leave.
+        completion = (
+            temporalio.bridge.proto.workflow_completion.WorkflowActivationCompletion(
+                run_id=run_id
+            )
+        )
+        completion.successful.commands.extend(commands)
+        uploads = await temporalio.bridge.worker.encode_completion(
+            completion,
+            self._data_converter,
+            encode_headers=self._encode_headers,
+            storage_concurrency_limit=self._max_workflow_task_external_storage_concurrency,
+            context_free_data_converter=self._data_converter,
+            namespace=self._namespace,
+        )
+        self._bridge_worker().submit_stream_commands(
+            run_id, completion.successful.commands
+        )
+        return uploads
 
     async def _handle_cache_eviction(
         self,
@@ -749,6 +797,7 @@ class _WorkflowWorker:  # type:ignore[reportUnusedClass]
         self,
         act: temporalio.bridge.proto.workflow_activation.WorkflowActivation,
         init: temporalio.bridge.proto.workflow_activation.InitializeWorkflow,
+        stream_commands: _StreamCommandSender,
     ) -> WorkflowInstance:
         # Get the definition
         defn = self._workflows.get(init.workflow_type, self._dynamic_workflow)
@@ -834,6 +883,7 @@ class _WorkflowWorker:  # type:ignore[reportUnusedClass]
                 init
             ),
             stream_config=self._stream_config,
+            submit_stream_commands=stream_commands,
         )
         if defn.sandboxed:
             return self._workflow_runner.create_instance(det)
@@ -944,9 +994,11 @@ class _RunningWorkflow:
         self,
         instance: WorkflowInstance,
         workflow_id: str,
+        stream_commands: _StreamCommandSender | None = None,
     ):
         self.instance = instance
         self.workflow_id = workflow_id
+        self.stream_commands = stream_commands
         self.deadlocked_activation_task: Awaitable | None = None
         self._deadlock_can_be_interrupted_lock = threading.Lock()
         self._deadlock_can_be_interrupted = False

@@ -9,6 +9,7 @@ use std::collections::HashSet;
 use std::marker::PhantomData;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+use temporalio_common::protos::coresdk::workflow_commands::WorkflowCommand;
 use temporalio_common::protos::coresdk::workflow_completion::WorkflowActivationCompletion;
 use temporalio_common::protos::coresdk::{
     nexus::NexusTaskCompletion, ActivityHeartbeat, ActivityTaskCompletion,
@@ -674,6 +675,22 @@ impl WorkerRef {
         proto
             .py()
             .detach(move || worker.record_activity_heartbeat(heartbeat));
+        Ok(())
+    }
+
+    fn submit_stream_commands(&self, run_id: &str, commands: Vec<Vec<u8>>) -> PyResult<()> {
+        enter_sync!(self.runtime);
+        let commands = commands
+            .iter()
+            .map(|command| WorkflowCommand::decode(command.as_slice()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| PyValueError::new_err(format!("Invalid proto: {err}")))?;
+        let Some(worker) = self.worker.as_ref() else {
+            return Err(PyRuntimeError::new_err(
+                "The Worker shut down before it handed the Stream commands to Core",
+            ));
+        };
+        worker.submit_stream_commands(run_id, commands);
         Ok(())
     }
 

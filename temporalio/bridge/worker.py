@@ -19,6 +19,7 @@ import temporalio.bridge.proto
 import temporalio.bridge.proto.activity_task
 import temporalio.bridge.proto.nexus
 import temporalio.bridge.proto.workflow_activation
+import temporalio.bridge.proto.workflow_commands
 import temporalio.bridge.proto.workflow_completion
 import temporalio.bridge.runtime
 import temporalio.bridge.streams
@@ -268,6 +269,18 @@ class Worker:
     ) -> None:
         """Record an activity heartbeat."""
         self._ref.record_activity_heartbeat(comp.SerializeToString())  # type: ignore[reportOptionalMemberAccess]
+
+    def submit_stream_commands(
+        self,
+        run_id: str,
+        commands: Sequence[temporalio.bridge.proto.workflow_commands.WorkflowCommand],
+    ) -> None:
+        """Hand Stream commands of a running activation to Core before its
+        completion.
+        """
+        self._ref.submit_stream_commands(  # type: ignore[reportOptionalMemberAccess]
+            run_id, [command.SerializeToString() for command in commands]
+        )
 
     def request_workflow_eviction(self, run_id: str) -> None:
         """Request a workflow be evicted."""

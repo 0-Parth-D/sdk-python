@@ -197,6 +197,15 @@ class WorkflowInstanceDetails:
     """Serialization context of the Nexus operation handler that started the workflow, if any."""
     stream_config: temporalio.streams.StreamConfig | None = None
     """Stream Stores for the Stream calls of the workflow, if any."""
+    submit_stream_commands: (
+        Callable[
+            [Sequence[temporalio.bridge.proto.workflow_commands.WorkflowCommand]],
+            None,
+        ]
+        | None
+    ) = None
+    """Hands the Stream commands of a running activation to Core before its
+    completion, if any. Workflow code calls it on its own thread."""
 
 
 class WorkflowInstance(ABC):
@@ -360,7 +369,9 @@ class _WorkflowInstanceImpl(  # type: ignore[reportImplicitAbstractClass]
         self._pending_nexus_operations: dict[int, _NexusOperationHandle] = {}
         self._pending_external_signals: dict[int, tuple[asyncio.Future, str]] = {}
         self._pending_external_cancels: dict[int, tuple[asyncio.Future, str]] = {}
-        self._streams = _WorkflowStreams(self, det.stream_config)
+        self._streams = _WorkflowStreams(
+            self, det.stream_config, det.submit_stream_commands
+        )
         # Keyed by type
         self._curr_seqs: dict[str, int] = {}
         # TODO(cretz): Any concerns about not sharing this? Maybe the types I
