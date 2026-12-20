@@ -3,11 +3,14 @@
 Workflow code must do the same thing each time it replays, but a Store call is I/O
 whose answer can change. So Workflow code never calls a Store itself:
 
-* An append is a command with no result. Core writes it to the Store while the
-  Workflow Task is open. History only gets how far the appends of each Stream are
-  settled, in a ``core_stream_flush`` marker with ``seq`` 0.
-* A flush is a command too. Core answers it once the Store answered the appends
-  before it, and records the answer in a ``core_stream_flush`` marker in History.
+* An append is a command with no result. Core calls the Store for it at once, and
+  keeps the Workflow Task open until it has a result. History only gets how far
+  the appends of each Stream have results, in a ``core_stream_flush`` marker with
+  ``seq`` 0. A long series of appends with no await goes to Core before the
+  activation completes, so the Store gets the first ones while Workflow code runs.
+* A flush is a command too. Core answers it once each append before it has a
+  result, and records the answer in a ``core_stream_flush`` marker in History.
+  Only a flush reports a refused append, and a refusal fails no Workflow Task.
   A replay takes the answer from the marker and doesn't call the Store, so it
   writes nothing.
 * Core has no command for create and describe, so they run as Local Activities of
@@ -275,21 +278,6 @@ class _WorkflowStreams:  # pyright: ignore[reportUnusedClass]
             future.set_exception(error)
         else:
             future.set_result(job.flushed)
-
-    def unread_refusal(self) -> Exception | None:
-        """Return the failure of the Workflow Task for a run that ends while a refusal
-        waits. Core counted it as reported, so only the retry gets it from Core again.
-        """
-        kept = next(iter(self._refusals.items()), None)
-        if kept is None:
-            return None
-        (store, stream_id), (_, refusal) = kept
-        error = RuntimeError(
-            f'StreamAppendRefused: The Store "{store}" refused an append to Stream '
-            f'"{stream_id}", and no FlushStream result reported it: {refusal}'
-        )
-        error.__cause__ = refusal
-        return error
 
     def _keep(self, stream: _Stream, seq: int, refusal: BaseException) -> None:
         kept = self._refusals.get(stream)

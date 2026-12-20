@@ -614,23 +614,6 @@ class _WorkflowInstanceImpl(  # type: ignore[reportImplicitAbstractClass]
                     )
                 activation_err = None
 
-        def is_completion(
-            command: temporalio.bridge.proto.workflow_commands.workflow_commands_pb2.WorkflowCommand,
-        ):
-            return (
-                command.HasField("complete_workflow_execution")
-                or command.HasField("continue_as_new_workflow_execution")
-                or command.HasField("fail_workflow_execution")
-                or command.HasField("cancel_workflow_execution")
-            )
-
-        if (
-            activation_err is None
-            and not self._deleting
-            and any(map(is_completion, self._current_completion.successful.commands))
-        ):
-            activation_err = self._streams.unread_refusal()
-
         # Apply versioning behavior if one was established
         if self._versioning_behavior:
             self._current_completion.successful.versioning_behavior = (
@@ -679,6 +662,16 @@ class _WorkflowInstanceImpl(  # type: ignore[reportImplicitAbstractClass]
                     f"Failed converting activation exception: {inner_err}"
                 )
                 self._current_completion.failed.failure.application_failure_info.SetInParent()
+
+        def is_completion(
+            command: temporalio.bridge.proto.workflow_commands.workflow_commands_pb2.WorkflowCommand,
+        ):
+            return (
+                command.HasField("complete_workflow_execution")
+                or command.HasField("continue_as_new_workflow_execution")
+                or command.HasField("fail_workflow_execution")
+                or command.HasField("cancel_workflow_execution")
+            )
 
         if any(map(is_completion, self._current_completion.successful.commands)):
             self._warn_if_unfinished_handlers()

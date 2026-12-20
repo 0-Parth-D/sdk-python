@@ -53,10 +53,14 @@ already made when only its answer got lost.
 
 ## Workflow calls
 
-- Appends are at-least-once. A Workflow Task retry can write its batch again, as a
+- Appends are at-least-once. A Workflow Task retry can write its appends again, as a
   later attempt of the same Producer.
-- Core fails the Workflow Task for a Store outage during an append, so the task runs
-  again. Workflow code never gets that error.
+- Core calls the Store for each append at once and keeps the Workflow Task open until
+  each one has a result. A refused append fails no Workflow Task. Only the next flush
+  of its Stream raises the refusal.
+- If a flush waits and the oldest pending append of its Stream has had no result for
+  the `outage_deadline` of `WorkflowStreamStoreConfig`, Core drops the pending
+  appends and the flush raises `STORE_UNAVAILABLE`.
 - A Store outage during a create or a describe raises a `RuntimeError`, and a call
   with no Store to go to raises a `ValueError`. Like any other error of Workflow code,
   they fail the Workflow Task unless Workflow code catches them or the Workflow's
@@ -64,5 +68,6 @@ already made when only its answer got lost.
   reaches Workflow code as it is.
 - Core has no command for create and describe, so they run as Local Activities and
   pass through Worker interceptors.
-- Await each call before the Workflow completes. Core can drop a call that's still
-  pending when the Workflow completes.
+- Flush before the Workflow completes. When the Workflow completes, Core waits for
+  the appends that have no result until the Workflow Task heartbeats, and then drops
+  them.

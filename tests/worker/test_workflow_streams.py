@@ -698,7 +698,7 @@ class _EndAfterCancelledFlushWorkflow:
         await workflow.sleep(1)
 
 
-async def test_a_run_that_ends_while_a_refusal_waits_fails_the_workflow_task() -> None:
+async def test_a_run_that_ends_while_a_refusal_waits_completes() -> None:
     instance = _new_instance(
         _EndAfterCancelledFlushWorkflow,
         temporalio.streams.StreamConfig([MemoryStreamStore(name="a")]),
@@ -711,9 +711,9 @@ async def test_a_run_that_ends_while_a_refusal_waits_fails_the_workflow_task() -
         _resolve_call(_Call("flush", "s", refusal=_REFUSALS[0]), 1),
         WorkflowActivationJob(fire_timer=FireTimer(seq=1)),
     )
-    # Core counted the refusal as reported, so a completed run would lose it.
-    assert completion.HasField("failed")
-    assert completion.failed.failure.message.startswith("StreamAppendRefused: ")
+    # Only a flush reports a refusal, so the refusal fails no Workflow Task.
+    [command] = completion.successful.commands
+    assert command.HasField("complete_workflow_execution")
 
 
 class _HandOff:
