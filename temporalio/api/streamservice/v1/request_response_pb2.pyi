@@ -80,9 +80,10 @@ class AppendRecordsRequest(google.protobuf.message.Message):
     the request id, it returns the original response and does not write the batch again.
 
     How long the Store remembers depends on the Producer. For a `workflow` Producer, it remembers
-    every request id of the latest attempt on the Stream, until a later attempt of that Producer
-    writes or the Store drops an idle Producer. For other Producers, it remembers a recent window of
-    request ids. An empty or forgotten request id lets the batch be written twice.
+    the request ids of every attempt on the Stream until it drops the idle Producer. A Store that
+    fences may forget the request ids of an older attempt once a later attempt writes. For other
+    Producers, it remembers a recent window of request ids. An empty or forgotten request id lets the
+    batch be written twice.
     """
 
     DESCRIPTOR: google.protobuf.descriptor.Descriptor

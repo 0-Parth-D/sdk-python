@@ -2034,14 +2034,11 @@ def test_next_read_resumes_after_the_last_returned_record(
 @pytest.mark.parametrize(
     "bad, error",
     [
-        ({"retry_initial_interval": timedelta(0)}, ValueError),
-        ({"retry_initial_interval": timedelta(microseconds=999)}, ValueError),
-        ({"retry_initial_interval": timedelta(seconds=3)}, ValueError),
-        ({"try_deadline": timedelta(0)}, ValueError),
-        ({"try_deadline": timedelta(microseconds=999)}, ValueError),
-        ({"max_concurrent_requests": 0}, ValueError),
-        ({"max_concurrent_requests": True}, TypeError),
-        ({"max_concurrent_requests": 2.0}, TypeError),
+        ({"outage_deadline": timedelta(0)}, ValueError),
+        ({"outage_deadline": timedelta(microseconds=999)}, ValueError),
+        ({"max_pending_append_bytes": 0}, ValueError),
+        ({"max_pending_append_bytes": True}, TypeError),
+        ({"max_pending_append_bytes": 2.0}, TypeError),
     ],
 )
 def test_a_workflow_store_config_out_of_its_range_is_refused(
@@ -2053,12 +2050,10 @@ def test_a_workflow_store_config_out_of_its_range_is_refused(
 
 def test_workflow_store_configs_reach_core_in_whole_milliseconds() -> None:
     store_config = temporalio.streams.WorkflowStreamStoreConfig(
-        retry_initial_interval=timedelta(milliseconds=1),
-        retry_max_interval=timedelta(microseconds=2999),
-        try_deadline=timedelta(seconds=1, microseconds=500),
-        max_concurrent_requests=1,
+        outage_deadline=timedelta(seconds=1, microseconds=500),
+        max_pending_append_bytes=1,
     )
-    assert store_config._millis() == (1, 2, 1000, 1)
+    assert store_config._millis() == (1000, 1)
 
 
 def test_workflow_store_configs_must_name_a_store() -> None:

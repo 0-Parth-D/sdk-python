@@ -187,14 +187,16 @@ class StreamFlushMarkerData(google.protobuf.message.Message):
 
     * The result of one `FlushStream` command. Replay delivers the result from the marker in the
       same activation.
-    * The flushes that Core made itself, with `seq` 0. A Workflow Task completion, also one at the
-      Workflow Task heartbeat, records one such marker for each Stream with an append above the mark
-      that History records. Its `appended_through` is the mark of the Stream. The Store answered
-      every append to it up to that `seq`, written or refused. Its result is `flushed`, with the
-      last offset that the Store returned for an append of the run to the Stream, and `refusals`
-      has the refusals that the next `FlushStream` results report. Its `activation_index` and
-      `activation_sub_index` are 0, and lang receives no job for it. Replay drops the appends up to
-      the mark, also when it merges the Workflow Task into the next one.
+    * The state of one Stream at a Workflow Task completion, with `seq` 0. Each completion, also one
+      at the Workflow Task heartbeat or one that ends the Workflow, records one such marker for each
+      Stream whose `appended_through` rose above the last one in History, or that has appends that
+      no marker counts yet. A completion with neither for a Stream records no marker for it. Every
+      append to the Stream up to `appended_through` has a result, written or refused. The result is
+      `flushed`, with the last offset that the Store returned for an append of the run to the
+      Stream. `refusals` has the refusals that the next `FlushStream` results report.
+      `activation_index` and `activation_sub_index` are 0, and lang receives no job for the marker.
+      Replay drops the appends up to `appended_through`, and fails as nondeterministic if the last
+      replayed append to the Stream is below it.
     """
 
     DESCRIPTOR: google.protobuf.descriptor.Descriptor
@@ -208,9 +210,10 @@ class StreamFlushMarkerData(google.protobuf.message.Message):
     FAILURE_FIELD_NUMBER: builtins.int
     APPENDED_THROUGH_FIELD_NUMBER: builtins.int
     REFUSALS_FIELD_NUMBER: builtins.int
-    COUNTS_EARLIER_TASKS_FIELD_NUMBER: builtins.int
+    COUNT_FIELD_NUMBER: builtins.int
+    SEQ_HASH_FIELD_NUMBER: builtins.int
     seq: builtins.int
-    """The `seq` of the `FlushStream` command, or 0 for the flushes that Core made."""
+    """The `seq` of the `FlushStream` command, or 0 for the marker of a Workflow Task completion."""
     stream_id: builtins.str
     store: builtins.str
     """The Store name in the command's `stream`, empty if it has none. Replay checks it and
@@ -227,14 +230,23 @@ class StreamFlushMarkerData(google.protobuf.message.Message):
     """
     appended_through: builtins.int
     """The `seq` of the last `AppendToStream` to this Stream issued before the flush, 0 if none.
-    The result is delivered only once the Store has answered every append to the Stream before
-    the flush, so every append to the Stream up to this `seq` is settled. Replay drops those
-    appends, and fails as nondeterministic if the commands have another last append.
+    Core delivers the result only once every append to the Stream up to this `seq` has a result.
+    Replay drops those appends, and fails as nondeterministic if the commands have another last
+    append.
     """
-    counts_earlier_tasks: builtins.bool
-    """True if the Worker applied this Workflow Task in one batch with earlier Workflow Tasks that
-    have no command, as a Worker with no cached run does when chunking is on. The activation
-    indexes in the markers of this Workflow Task then count from 0 at the start of that batch.
+    count: builtins.int
+    """The number of appends to the Stream that the marker covers and no earlier marker covers. A
+    marker of a `FlushStream` covers the appends up to `appended_through`. A marker with `seq` 0
+    covers the appends that Workflow code issued before its Workflow Task completion. Replay fails
+    as nondeterministic if the replayed Workflow code issues another number of those appends. Core
+    always sets it, and replay checks it only in a marker that has it.
+    """
+    seq_hash: builtins.bytes
+    """A hash of the `seq` of each append that `count` counts, in the order Workflow code issued
+    them: 64-bit FNV-1a over the 4 little-endian bytes of each `seq`, as 8 bytes with the most
+    significant first. Replay fails as nondeterministic if the replayed Workflow code sent other
+    appends to the Stream. Core always sets it, and replay checks it only when it isn't empty. A
+    marker whose hash has another size doesn't decode, and fails the Workflow Task.
     """
     @property
     def flushed(self) -> global___StreamFlushOffset:
@@ -266,25 +278,37 @@ class StreamFlushMarkerData(google.protobuf.message.Message):
         failure: global___StreamFailure | None = ...,
         appended_through: builtins.int = ...,
         refusals: collections.abc.Iterable[global___StreamRefusal] | None = ...,
-        counts_earlier_tasks: builtins.bool = ...,
+        count: builtins.int | None = ...,
+        seq_hash: builtins.bytes = ...,
     ) -> None: ...
     def HasField(
         self,
         field_name: typing.Literal[
-            "failure", b"failure", "flushed", b"flushed", "result", b"result"
+            "_count",
+            b"_count",
+            "count",
+            b"count",
+            "failure",
+            b"failure",
+            "flushed",
+            b"flushed",
+            "result",
+            b"result",
         ],
     ) -> builtins.bool: ...
     def ClearField(
         self,
         field_name: typing.Literal[
+            "_count",
+            b"_count",
             "activation_index",
             b"activation_index",
             "activation_sub_index",
             b"activation_sub_index",
             "appended_through",
             b"appended_through",
-            "counts_earlier_tasks",
-            b"counts_earlier_tasks",
+            "count",
+            b"count",
             "failure",
             b"failure",
             "flushed",
@@ -295,12 +319,19 @@ class StreamFlushMarkerData(google.protobuf.message.Message):
             b"result",
             "seq",
             b"seq",
+            "seq_hash",
+            b"seq_hash",
             "store",
             b"store",
             "stream_id",
             b"stream_id",
         ],
     ) -> None: ...
+    @typing.overload
+    def WhichOneof(
+        self, oneof_group: typing.Literal["_count", b"_count"]
+    ) -> typing.Literal["count"] | None: ...
+    @typing.overload
     def WhichOneof(
         self, oneof_group: typing.Literal["result", b"result"]
     ) -> typing.Literal["flushed", "failure"] | None: ...
@@ -363,7 +394,7 @@ class StreamFailure(google.protobuf.message.Message):
     MESSAGE_FIELD_NUMBER: builtins.int
     reason: builtins.str
     """The name of a `temporalio.api.enums.v1.StreamErrorReason` value, such as
-    `STREAM_ERROR_REASON_FENCED`. History keeps the name (i.e., the enum can't rename a value).
+    `STREAM_ERROR_REASON_FENCED`. History keeps the name, so the enum can't rename a value.
     """
     message: builtins.str
     """Truncated to 4096 bytes."""

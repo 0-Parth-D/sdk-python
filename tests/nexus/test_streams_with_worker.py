@@ -186,43 +186,44 @@ class _LocalProducerWorkflow:
         )
 
 
+@pytest.mark.parametrize("entry", [True, False])
 async def test_the_workflow_store_configs_of_the_config_reach_core(
-    client: Client,
+    client: Client, entry: bool
 ) -> None:
     store, writing = FaultStore(), Hold()
-    slow = temporalio.streams.WorkflowStreamStoreConfig(
-        try_deadline=timedelta(minutes=1)
-    )
     quick = temporalio.streams.WorkflowStreamStoreConfig(
-        retry_initial_interval=timedelta(milliseconds=50),
-        retry_max_interval=timedelta(milliseconds=50),
-        try_deadline=timedelta(milliseconds=200),
+        outage_deadline=timedelta(milliseconds=200), max_pending_append_bytes=1
     )
-    client = stream_client(
-        client,
-        store,
-        default_workflow_store_config=slow,
-        workflow_store_configs={store.name(): quick},
-    )
+    if entry:
+        client = stream_client(
+            client, store, workflow_store_configs={store.name(): quick}
+        )
+    else:
+        client = stream_client(client, store, default_workflow_store_config=quick)
     calls: list[list[Any]] = [
         ["create", "configs", 0],
         ["append", "configs", [1]],
+        ["append", "configs", [2]],
         ["flush", "configs"],
     ]
     store.faults["append_records"].append(writing)
-    # Under the default's try deadline of 1 minute, Core would resend the held append
-    # only after this timeout. So the entry of the Store must win.
+    # Under the default outage deadline of 1 minute, Core would give up on the held
+    # append only after this timeout. So the quick config must reach Core.
     async with asyncio.timeout(20):
         ran = await run(client, RunOptions(_CallsWorkflow, [calls]))
+    # Core dropped the held call when it gave up.
     assert writing.cancelled.is_set()
-    appends = [
-        request_id
-        for request, request_id in store.calls
-        if isinstance(request, AppendRecordsRequest)
-    ]
-    # The resend keeps the request id of the try that the deadline cut off.
-    assert len(appends) == 2 and appends[0] == appends[1]
-    assert ran.result == [["memory", True], ["0000000000000001"]]
+    # The second append would take the pending bytes past the limit of the config,
+    # so Core refused it with no Store call.
+    appends = [r for r in store.requests if isinstance(r, AppendRecordsRequest)]
+    assert len(appends) == 1
+    [created, [error, reason, message]] = ran.result
+    assert created == ["memory", True]
+    assert (error, reason) == (
+        "error",
+        StreamErrorReason.STREAM_ERROR_REASON_STORE_UNAVAILABLE,
+    )
+    assert "has been the oldest for 200ms" in message
 
 
 async def test_local_activity_producers_survive_timer_retries_and_worker_restart(

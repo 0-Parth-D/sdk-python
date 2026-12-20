@@ -13,10 +13,9 @@ import temporalio.api.streamservice.v1
 if TYPE_CHECKING:
     from temporalio.nexus.system.stream_service import StreamRef
 
-_StoreConfigMillis: TypeAlias = tuple[int, int, int, int]
-"""The ``retry_initial_interval``, ``retry_max_interval`` and ``try_deadline`` of
-:py:class:`WorkflowStreamStoreConfig` in milliseconds, and its
-``max_concurrent_requests``.
+_StoreConfigMillis: TypeAlias = tuple[int, int]
+"""The ``outage_deadline`` of :py:class:`WorkflowStreamStoreConfig` in milliseconds,
+and its ``max_pending_append_bytes``.
 """
 
 _StoreConfigsForCore: TypeAlias = tuple[
@@ -181,74 +180,71 @@ class StreamSelectContext:
 
 @dataclass(frozen=True)
 class WorkflowStreamStoreConfig:
-    """How a Worker retries the Store calls of Workflow code, and how many requests it
-    has in flight to a Store.
+    """How long a flush in Workflow code waits for a Store, and how many bytes of
+    appends wait for it.
 
-    SDK Core makes the Store calls of Workflow code and applies this config to each
-    Store separately. It retries a call while the Store raises ``STORE_UNAVAILABLE``
-    or doesn't answer within :py:attr:`try_deadline`. If a call is still retrying when
-    its Workflow Task heartbeats, Core fails the task, and the server retries the task
-    later. Client and Activity code make one try per call, so this config doesn't
-    apply to them.
+    SDK Core makes the Store calls of Workflow code. It calls the Store for each
+    append at once, and the Store retries an append through an outage. A flush
+    reports the appends before it once each has a result. If the oldest pending
+    append of the flush's Stream has been the oldest for :py:attr:`outage_deadline`
+    with no result, Core drops the pending appends to that Stream, and the flush
+    raises ``STORE_UNAVAILABLE``. With no flush waiting, the appends wait for the
+    Store as long as it takes.
 
-    Core gets each duration in whole milliseconds, so it drops any part below 1
+    Client and Activity code don't use this config. Their appends wait for the Store
+    until it answers, and a caller stops the wait when it cancels the flush.
+
+    Core gets the deadline in whole milliseconds, so it drops any part below 1
     millisecond.
 
     .. warning::
         This API is experimental and subject to change.
     """
 
-    retry_initial_interval: timedelta = timedelta(milliseconds=100)
-    """Wait after the first failed try. Each later wait doubles, up to
-    :py:attr:`retry_max_interval`, and varies by up to 20%. Must be at least 1
-    millisecond and at most :py:attr:`retry_max_interval`.
+    outage_deadline: timedelta = timedelta(minutes=1)
+    """How long a flush waits for the oldest pending append of its Stream to get a
+    result. An append becomes the oldest at its call if no earlier append of the run
+    to the Stream is pending, or else once the last earlier one has a result. So a
+    slow Store that makes progress doesn't hit it. Must be at least 1 millisecond.
+
+    After the outage, the later appends of the Stream also fail with
+    ``STORE_UNAVAILABLE``, with no Store call, until a Workflow Task starts after
+    History has the result of each earlier append.
     """
 
-    retry_max_interval: timedelta = timedelta(seconds=2)
-    """Longest wait between tries, before the variation."""
-
-    try_deadline: timedelta = timedelta(seconds=5)
-    """How long each try waits for the Store. Must be at least 1 millisecond."""
-
-    max_concurrent_requests: int = 100
-    """The most requests that a Worker has in flight to the Store at once. A call
-    over the limit waits for a free slot. Must be at least one.
+    max_pending_append_bytes: int = 64 * 1024 * 1024
+    """Most bytes of Records that a Workflow run can have in appends to the Store
+    that have no result yet. An append that would go over it gets no Store call and
+    fails with ``STORE_UNAVAILABLE``, and the next flush raises it. With no append
+    pending, any append gets its Store call. Must be at least one.
     """
 
     def __post_init__(self) -> None:
         """Check the config in the constructor.
 
         Raises :exc:`ValueError` for a value out of its range, and :exc:`TypeError`
-        for a :py:attr:`max_concurrent_requests` that isn't an ``int``.
+        for a :py:attr:`max_pending_append_bytes` that isn't an ``int``.
         """
-        millisecond = timedelta(milliseconds=1)
-        if not millisecond <= self.retry_initial_interval <= self.retry_max_interval:
+        if self.outage_deadline < timedelta(milliseconds=1):
             raise ValueError(
-                "WorkflowStreamStoreConfig.retry_initial_interval must be at least "
-                "1 millisecond and at most retry_max_interval."
+                "WorkflowStreamStoreConfig.outage_deadline must be at least "
+                "1 millisecond."
             )
-        if self.try_deadline < millisecond:
-            raise ValueError(
-                "WorkflowStreamStoreConfig.try_deadline must be at least 1 millisecond."
-            )
-        requests = self.max_concurrent_requests
-        if isinstance(requests, bool) or not isinstance(requests, int):
+        pending = self.max_pending_append_bytes
+        if isinstance(pending, bool) or not isinstance(pending, int):
             raise TypeError(
-                "WorkflowStreamStoreConfig.max_concurrent_requests must be an int."
+                "WorkflowStreamStoreConfig.max_pending_append_bytes must be an int."
             )
-        if requests < 1:
+        if pending < 1:
             raise ValueError(
-                "WorkflowStreamStoreConfig.max_concurrent_requests must be at least "
+                "WorkflowStreamStoreConfig.max_pending_append_bytes must be at least "
                 "one."
             )
 
     def _millis(self) -> _StoreConfigMillis:
-        millisecond = timedelta(milliseconds=1)
         return (
-            self.retry_initial_interval // millisecond,
-            self.retry_max_interval // millisecond,
-            self.try_deadline // millisecond,
-            self.max_concurrent_requests,
+            self.outage_deadline // timedelta(milliseconds=1),
+            self.max_pending_append_bytes,
         )
 
 
