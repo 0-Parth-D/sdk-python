@@ -255,6 +255,17 @@ async def _store_script(rng: random.Random) -> None:
         tuple[temporalio.api.streamservice.v1.AppendRecordsRequest, _Writer, str]
     ] = []
     writers: list[_Writer] = []
+    # The SDK makes concurrent appends, so the appends between two other calls run as
+    # tasks, in the order of their calls. Some are cancelled before they start.
+    started: list[tuple[asyncio.Task[Any], Any, Message]] = []
+
+    async def settle() -> None:
+        await asyncio.gather(*(task for task, _, _ in started), return_exceptions=True)
+        for task, expected, request in started:
+            answer = "cancelled" if task.cancelled() else await _answer(task)
+            assert answer == expected, f"{request}"
+        started.clear()
+
     for step in range(50):
         stream_id = rng.choice("xy")
         # Most writes come from another attempt of a Producer that the script already has.
@@ -272,6 +283,7 @@ async def _store_script(rng: random.Random) -> None:
                     ),
                 )
                 request_id = rng.choice(["", "r1", "r2"])
+                await settle()
                 expected = model.create(request, request_id)
                 answer = await _answer(
                     store.create_stream(request, request_id=request_id, context=_CALL)
@@ -296,10 +308,17 @@ async def _store_script(rng: random.Random) -> None:
                         temporalio.api.stream.v1.AppendRecord(body=body)
                     )
                 appends.append((request, writer, request_id))
-                expected = model.append(request, writer, request_id)
-                answer = await _answer(
+                task = asyncio.ensure_future(
                     store.append_records(request, request_id=request_id, context=_CALL)
                 )
+                if rng.random() < 0.2:
+                    task.cancel()
+                    started.append((task, "cancelled", request))
+                else:
+                    started.append(
+                        (task, model.append(request, writer, request_id), request)
+                    )
+                continue
             case _:
                 request = temporalio.api.streamservice.v1.ReadRecordsRequest(
                     stream_id=stream_id,
@@ -308,9 +327,11 @@ async def _store_script(rng: random.Random) -> None:
                     ),
                     max_records=rng.randrange(4),
                 )
+                await settle()
                 expected = model.read(request)
                 answer = await _answer(store.read_records(request, context=_CALL))
         assert answer == expected, f"step {step}: {request}"
+    await settle()
 
 
 def _streams(retention: int = 1) -> temporalio.testing.MemoryStreamStore:

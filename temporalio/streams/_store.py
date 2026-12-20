@@ -106,6 +106,29 @@ class StreamStore(ABC):
         resend. A missing Stream raises ``NOT_FOUND``.
 
         Return the offset of the last Record in the batch, or leave it empty.
+
+        The SDK calls this method for each append as soon as the append arrives, and
+        it doesn't wait for the answer to one call before it makes the next one. It
+        doesn't retry a call, and it takes an error as the refusal of that append. So
+        a Store handles these cases:
+
+        * Order: write the calls for one Stream in the order of the calls. The SDK
+          starts the calls in that order, so the order is fixed before the first
+          ``await`` of this method.
+        * Batching: a Store can send several waiting calls in one request. It still
+          recognizes a resend of each call by its own request id, because a later
+          Worker can send the same appends again in other groups.
+        * Refusal: raise the refusal for one call, and go on with the calls after it.
+        * Outage: keep the waiting calls and retry them, so that they stay pending
+          until the Store answers. If the Store gave up instead, the later calls
+          could reach the Stream first.
+        * Drop: if the SDK cancels a call, don't write it, unless the request for it
+          already went out. When the SDK drops several calls, it cancels the newest
+          call first, so the Store doesn't write a later call without the earlier
+          ones.
+
+        A Store that doesn't batch can queue each call for its Stream before its first
+        ``await``, and keep the call in that queue while it retries.
         """
         raise NotImplementedError
 
