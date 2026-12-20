@@ -6,6 +6,7 @@ use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyType};
 use std::{
+    future::Future,
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
     time::Duration,
 };
@@ -79,60 +80,68 @@ impl Drop for CallGuard<'_> {
 }
 
 impl PythonStore {
-    async fn call<Request, Response, R>(
-        &self,
+    // The Store contract fixes the order at the call, not at the first poll, so schedule it now.
+    fn call<'a, Request, Response, R>(
+        &'a self,
         method: &'static str,
         operation: &'static str,
         request: &Request,
         request_id: Option<&str>,
-    ) -> Result<Response, StreamError<R>>
+    ) -> impl Future<Output = Result<Response, StreamError<R>>> + Send + 'a
     where
         Request: Message,
         Response: Message + Default,
         R: WireReason,
     {
-        let Some(task_locals) = self.event_loop_task_locals.get() else {
-            return Err(StreamError::store_unavailable(
-                "The Worker hasn't set the event loop of its Stream Stores yet",
-            ));
-        };
+        let task_locals = self.event_loop_task_locals.get();
         let state = Arc::new(Mutex::new(CallState::Pending));
-        let _guard = CallGuard {
+        let guard = task_locals.map(|task_locals| CallGuard {
             state: state.clone(),
             task_locals,
-        };
-        let called = Python::try_attach(|py| {
-            let on_task = OnTask {
-                state: state.clone(),
-            };
-            let request = PyBytes::new(py, &request.encode_to_vec());
-            let caller = self.caller.bind(py);
-            let coroutine = match request_id {
-                Some(request_id) => caller.call_method1(method, (request, request_id, on_task))?,
-                None => caller.call_method1(method, (request, on_task))?,
-            };
-            pyo3_async_runtimes::into_future_with_locals(task_locals, coroutine)
         });
-        let answer = match called {
-            Some(Ok(answer)) => answer.await,
-            Some(Err(err)) => Err(err),
-            None => return Err(interpreter_gone(operation)),
-        };
-        let done = Python::try_attach(|py| {
-            let _task = std::mem::replace(&mut *lock(&state), CallState::Done);
-            match answer {
-                Ok(response) => (response.bind(py).cast::<PyBytes>().ok())
-                    .and_then(|bytes| Response::decode(bytes.as_bytes()).ok())
-                    .ok_or_else(|| {
-                        StreamError::store_corrupt(format!(
-                            "The Store didn't answer the {operation} call with its encoded \
-                             response message"
-                        ))
-                    }),
-                Err(err) => Err(store_error(py, err)),
-            }
+        let called = task_locals.and_then(|task_locals| {
+            Python::try_attach(|py| {
+                let on_task = OnTask {
+                    state: state.clone(),
+                };
+                let request = PyBytes::new(py, &request.encode_to_vec());
+                let caller = self.caller.bind(py);
+                let coroutine = match request_id {
+                    Some(request_id) => {
+                        caller.call_method1(method, (request, request_id, on_task))?
+                    }
+                    None => caller.call_method1(method, (request, on_task))?,
+                };
+                pyo3_async_runtimes::into_future_with_locals(task_locals, coroutine)
+            })
         });
-        done.unwrap_or_else(|| Err(interpreter_gone(operation)))
+        async move {
+            let Some(_guard) = guard else {
+                return Err(StreamError::store_unavailable(
+                    "The Worker hasn't set the event loop of its Stream Stores yet",
+                ));
+            };
+            let answer = match called {
+                Some(Ok(answer)) => answer.await,
+                Some(Err(err)) => Err(err),
+                None => return Err(interpreter_gone(operation)),
+            };
+            let done = Python::try_attach(|py| {
+                let _task = std::mem::replace(&mut *lock(&state), CallState::Done);
+                match answer {
+                    Ok(response) => (response.bind(py).cast::<PyBytes>().ok())
+                        .and_then(|bytes| Response::decode(bytes.as_bytes()).ok())
+                        .ok_or_else(|| {
+                            StreamError::store_corrupt(format!(
+                                "The Store didn't answer the {operation} call with its encoded \
+                                 response message"
+                            ))
+                        }),
+                    Err(err) => Err(store_error(py, err)),
+                }
+            });
+            done.unwrap_or_else(|| Err(interpreter_gone(operation)))
+        }
     }
 }
 
