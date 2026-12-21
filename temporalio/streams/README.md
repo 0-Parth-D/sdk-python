@@ -59,8 +59,8 @@ already made when only its answer got lost.
 
 ## Client and Activity appends
 
-- An append calls the Store at once, and the appends of a Producer wait for the Store
-  until it answers. A flush waits for the appends before it. It raises the first
+- An append calls the Store immediately, and the appends of a Producer wait for the
+  Store until it responds. A flush waits for the appends before it. It raises the first
   failure among them that no flush raised, or returns the last offset.
 - To stop the wait, cancel the flush or give it an `rpc_timeout`. The SDK then drops
   the pending appends of the Producer to the Stream, the newest first. A flush that

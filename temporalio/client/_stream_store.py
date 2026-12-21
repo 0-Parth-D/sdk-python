@@ -2,9 +2,9 @@
 
 The server doesn't run Stream calls. A create, read, describe, append or flush reaches
 the end of the client's interceptor chain, which sends it to a Store of the client's
-``StreamConfig`` rather than to the server. An append calls the Store at once, and a
-flush waits for the appends before it. This module checks each request, and the answer
-to a create and to a describe, the way the Stream runtime in Core's
+``StreamConfig`` rather than to the server. An append calls the Store immediately,
+and a flush waits for the appends before it. This module checks each request, and the
+response to a create and to a describe, the way the Stream runtime in Core's
 ``temporalio-streams`` crate does.
 """
 
@@ -596,8 +596,8 @@ class _ClientStreamAppends:  # pyright: ignore[reportUnusedClass]
         rpc_metadata: Mapping[str, str | bytes] | None,
         rpc_timeout: timedelta | None,
     ) -> None:
-        """Call the Store for the append at once. The next flush of its Producer
-        reports the result.
+        """Call the Store for the append immediately. The next flush of its
+        Producer reports the result.
 
         ``rpc_timeout`` bounds the Store call of the append. When it runs out, the
         SDK drops this append and each later pending append of its Producer to the
@@ -737,8 +737,8 @@ class _Line:
     """The appends of one Producer to one Stream of a Store, from a client or its
     Activities.
 
-    The Store gets each append at once, in call order, and no append waits for an
-    earlier one. A flush waits until each append before it has a result. It reports
+    The Store gets each append immediately, in call order, and no append waits for
+    an earlier one. A flush waits until each append before it has a result. It reports
     the first failure among the appends that no flush reported, or else the last
     offset of the line. A refusal doesn't stop the later appends.
 
