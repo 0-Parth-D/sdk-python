@@ -16,8 +16,7 @@ convert it back with the `Producer` type:
 
 ```python
 from temporalio import activity
-from temporalio.nexus.system.stream_service import Producer
-from temporalio.streams import current_producer
+from temporalio.streams import Producer, current_producer
 
 activity.heartbeat(activity.payload_converter().to_payload(current_producer()))
 

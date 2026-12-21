@@ -32,7 +32,7 @@ reexports: dict[Path, dict[str, list[str] | None]] = {
         "temporalio.nexus.system.workflow_service": None,
     },
     base_dir / "temporalio" / "streams" / "__init__.py": {
-        "temporalio.nexus.system.stream_service": ["StreamRef"],
+        "temporalio.nexus.system.stream_service": ["Producer", "StreamRef"],
         "temporalio.nexus.system.stream_service.client": None,
     },
     base_dir / "temporalio" / "streams" / "workflow.py": {
