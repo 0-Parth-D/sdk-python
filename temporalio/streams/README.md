@@ -35,9 +35,16 @@ last completed Workflow Task, or zero for the first task. Each retry has its own
 ## Read a Stream
 
 A read needs a body type to decode the Records, so pass `body_type=` or a typed ref
-such as `StreamRef[str](id=...)` to `get_stream`. A ref without a body type raises
-`TypeError` when read. A Stream from `create_stream` without a body type accepts any
-body.
+such as `StreamRef[str](id=...)` to `get_stream`:
+
+```python
+from temporalio.streams import StreamRef
+
+page = await client.get_stream(StreamRef[str](id="orders")).read_page()
+```
+
+A ref without a body type raises `TypeError` when read. A Stream from `create_stream`
+without a body type accepts any body.
 
 ## Intercept Stream calls
 

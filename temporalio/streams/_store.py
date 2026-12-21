@@ -52,9 +52,9 @@ class StreamStore(ABC):
     def name(self) -> str:
         """Return the Store name registered in :py:class:`StreamConfig`.
 
-        A ``StreamRef`` keeps this name, and later calls find the Store by it, so
-        never change it. Two instances of one Store class can have different
-        names.
+        A :py:class:`temporalio.streams.StreamRef` keeps this name, and later calls
+        find the Store by it, so never change it. Two instances of one Store class
+        can have different names.
         """
         raise NotImplementedError
 
@@ -293,7 +293,8 @@ class StreamConfig:
     """
 
     store_selector: Callable[[StreamSelectContext], StreamStore] | None = None
-    """Pick the Store for a call whose ``StreamRef`` has no Store name.
+    """Pick the Store for a call whose :py:class:`temporalio.streams.StreamRef` has
+    no Store name.
 
     Return an instance from :py:attr:`stores`. Several Stores need a selector.
     Without one, the only Store gets these calls.
