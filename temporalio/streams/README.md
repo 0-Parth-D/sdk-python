@@ -70,9 +70,10 @@ already made when only its answer got lost.
 - Core calls the Store for each append at once and keeps the Workflow Task open until
   each one has a result. A refused append fails no Workflow Task. Only the next flush
   of its Stream raises the refusal.
-- If a flush waits and the oldest pending append of its Stream has had no result for
-  the `outage_deadline` of `WorkflowStreamStoreConfig`, Core drops the pending
-  appends and the flush raises `STORE_UNAVAILABLE`.
+- A flush raises `STORE_UNAVAILABLE` when the Store hasn't answered the oldest
+  pending append of its Stream within the `outage_deadline` of
+  `WorkflowStreamStoreConfig`, or when an append would pass its
+  `max_pending_append_bytes`. After an outage, Core drops the pending appends.
 - A Store outage during a create or a describe raises a `RuntimeError`, and a call
   with no Store to go to raises a `ValueError`. Like any other error of Workflow code,
   they fail the Workflow Task unless Workflow code catches them or the Workflow's

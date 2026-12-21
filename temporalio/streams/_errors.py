@@ -24,9 +24,11 @@ class StreamError(ApplicationError):
     doesn't support (yet). A blind retry rarely helps with those, so the caller
     decides what to do.
 
-    Workflow code never gets ``STREAM_ERROR_REASON_STORE_UNAVAILABLE``. Core fails
-    the Workflow Task for an outage during an append, and a create or a describe
-    raises :exc:`RuntimeError`.
+    In Workflow code, a flush raises ``STREAM_ERROR_REASON_STORE_UNAVAILABLE`` when
+    the Store hasn't answered the oldest pending append of the Stream within the
+    ``outage_deadline`` of :py:class:`temporalio.streams.WorkflowStreamStoreConfig`,
+    or when an append would pass its ``max_pending_append_bytes``. A Store outage
+    during a create or a describe raises :exc:`RuntimeError` instead.
 
     .. warning::
         This API is experimental and subject to change.
