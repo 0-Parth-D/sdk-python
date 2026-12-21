@@ -280,6 +280,14 @@ class _WorkflowStreams:  # pyright: ignore[reportUnusedClass]
             future.set_result(job.flushed)
 
     def _keep(self, stream: _Stream, seq: int, refusal: BaseException) -> None:
+        # Core reports the appends of an outage again in the next flush, so only a
+        # refusal waits for a caller.
+        if (
+            isinstance(refusal, StreamError)
+            and refusal.reason
+            == StreamErrorReason.STREAM_ERROR_REASON_STORE_UNAVAILABLE
+        ):
+            return
         kept = self._refusals.get(stream)
         if kept is None or seq < kept[0]:
             self._refusals[stream] = (seq, refusal)

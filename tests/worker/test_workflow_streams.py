@@ -615,13 +615,19 @@ async def test_stream_calls_keep_call_order_and_their_results_in_reverse_jobs(
 async def test_a_refusal_that_reaches_a_cancelled_flush_fails_the_next_flush_of_its_stream(
     replaying: bool,
 ) -> None:
+    # Core reports the appends of an outage again in the next flush, so the SDK keeps
+    # no outage.
+    outage = _Call("flush", "s", "a", cancel=True, refusal=_UNAVAILABLE)
     first = _Call("flush", "s", "a", cancel=True, refusal=_REFUSALS[0])
     second = _Call("flush", "s", "a", cancel=True, refusal=_REFUSALS[1])
     other = _Call("flush", "other", "a")
     refused = _Call("flush", "s", "a", refusal=_REFUSALS[2])
     last = _Call("flush", "s", "a")
-    flushes = [first, second, other, refused, last]
-    _Script.phases = [[_Call("append", "s", "a", [1]), first, second], flushes[2:]]
+    flushes = [outage, first, second, other, refused, last]
+    _Script.phases = [
+        [_Call("append", "s", "a", [1]), outage, first, second],
+        flushes[3:],
+    ]
     _Script.intercepted, _Script.local_activities = [], []
     instance = _new_instance(
         _ScriptWorkflow, temporalio.streams.StreamConfig([MemoryStreamStore(name="a")])
@@ -635,7 +641,7 @@ async def test_a_refusal_that_reaches_a_cancelled_flush_fails_the_next_flush_of_
         command.flush_stream.seq
         for command in completion.successful.commands
         if command.HasField("flush_stream")
-    ] == [1, 2, 3, 4, 5]
+    ] == [1, 2, 3, 4, 5, 6]
     # Core answers in command order. As in Core, a flush reports the first refusal
     # that no flush reported, and the later ones count as reported with it.
     completion = await _activate(
@@ -648,9 +654,10 @@ async def test_a_refusal_that_reaches_a_cancelled_flush_fails_the_next_flush_of_
     assert [call.outcome for call in flushes] == [
         "cancelled",
         "cancelled",
-        b"last3",
+        "cancelled",
+        b"last4",
         _REFUSALS[0],
-        b"last5",
+        b"last6",
     ]
 
 
