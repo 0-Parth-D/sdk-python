@@ -151,8 +151,8 @@ fn interpreter_gone<R: WireReason>(operation: &str) -> StreamError<R> {
     ))
 }
 
-// A `StreamError` from the Store keeps its reason. Any other exception becomes
-// `STORE_UNAVAILABLE`, which is retryable.
+// A `StreamError` from the Store keeps its reason. Any other exception becomes the retryable
+// `STORE_UNAVAILABLE`, which Core's runtime turns into `STORE_CORRUPT` for an append.
 fn store_error<R: WireReason>(py: Python<'_>, err: PyErr) -> StreamError<R> {
     let refusal = || -> PyResult<Option<(i32, String)>> {
         let value = err.value(py);

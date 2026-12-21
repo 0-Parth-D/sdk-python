@@ -15,9 +15,13 @@ import temporalio.nexus.system
 import temporalio.streams
 import temporalio.streams.workflow
 from temporalio import activity, workflow
-from temporalio.api.enums.v1 import EventType, StreamErrorReason, TaskQueueType
+from temporalio.api.enums.v1 import (
+    EventType,
+    StreamErrorReason,
+    TaskQueueType,
+    WorkflowTaskFailedCause,
+)
 from temporalio.api.streamservice.v1 import (
-    AppendRecordsRequest,
     CreateStreamRequest,
     CreateStreamResponse,
     DescribeStreamResponse,
@@ -197,6 +201,25 @@ class _LocalProducerWorkflow:
         )
 
 
+@workflow.defn
+class _OutageThenLimitWorkflow:
+    @workflow.run
+    async def run(self, stream_id: str) -> list[Any]:
+        stream = temporalio.streams.workflow.get_stream(StreamRef[int](id=stream_id))
+        stream.append(1)
+        outage: list[Any] = []
+        try:
+            await stream.flush()
+        except StreamError as err:
+            outage = [err.reason, err.message]
+        # The timer completes the Workflow Task, so append 2 comes in the next one,
+        # while append 1 is still pending.
+        await workflow.sleep(timedelta(milliseconds=1))
+        stream.append(2)
+        await stream.flush()
+        return outage
+
+
 @pytest.mark.parametrize("entry", [True, False])
 async def test_the_workflow_store_configs_of_the_config_reach_core(
     client: Client, entry: bool
@@ -211,30 +234,29 @@ async def test_the_workflow_store_configs_of_the_config_reach_core(
         )
     else:
         client = stream_client(client, store, default_workflow_store_config=quick)
-    calls: list[list[Any]] = [
-        ["create", "configs", 0],
-        ["append", "configs", [1]],
-        ["append", "configs", [2]],
-        ["flush", "configs"],
-    ]
+    await client.create_stream(id="configs", body_type=int)
     store.faults["append_records"].append(writing)
-    # Under the default outage deadline of 1 minute, Core would give up on the held
-    # append only after this timeout. So the quick config must reach Core.
-    async with asyncio.timeout(20):
-        ran = await run(client, RunOptions(_CallsWorkflow, [calls]))
-    # Core dropped the held call when it gave up.
-    assert writing.cancelled.is_set()
-    # The second append would take the pending bytes past the limit of the config,
-    # so Core refused it with no Store call.
-    appends = [r for r in store.requests if isinstance(r, AppendRecordsRequest)]
-    assert len(appends) == 1
-    [created, [error, reason, message]] = ran.result
-    assert created == ["memory", True]
-    assert (error, reason) == (
-        "error",
-        StreamErrorReason.STREAM_ERROR_REASON_STORE_UNAVAILABLE,
+    options = RunOptions(
+        _OutageThenLimitWorkflow, ["configs"], task_timeout=timedelta(seconds=2)
     )
+    # Under the default outage deadline of 1 minute, the flush would fail only after
+    # this timeout. So the quick config must reach Core.
+    async with asyncio.timeout(20):
+        ran = await run(client, options)
+    [reason, message] = ran.result
+    assert reason == StreamErrorReason.STREAM_ERROR_REASON_STORE_UNAVAILABLE
     assert "has been the oldest for 200ms" in message
+    # Append 2 would take the pending bytes past the limit of the config, so Core
+    # held it and failed the Workflow Task at its heartbeat.
+    [failed] = _events(ran.history, EventType.EVENT_TYPE_WORKFLOW_TASK_FAILED)
+    assert failed.workflow_task_failed_event_attributes.cause == (
+        WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_PENDING_STREAM_APPENDS_LIMIT_EXCEEDED
+    )
+    # The eviction dropped the held call. The retry wrote append 1 again, with the
+    # request id of its first call, and sent append 2 once append 1 had a result.
+    assert writing.cancelled.is_set()
+    page = await client.get_stream(StreamRef[int](id="configs")).read_page()
+    assert [record.body for record in page.records] == [1, 2]
 
 
 def _hand_offs(monkeypatch: pytest.MonkeyPatch) -> list[int]:
@@ -722,6 +744,9 @@ class _SwapWorkflow:
         await created.describe()
         stream = temporalio.streams.workflow.get_stream(StreamRef[int](id=shared))
         stream.append(2)
+        # Without the flush, a later Workflow Task of the uncached run could send the
+        # append again, with the same request id.
+        await stream.flush()
         await workflow.execute_activity(
             _append_to, shared, start_to_close_timeout=timedelta(seconds=10)
         )

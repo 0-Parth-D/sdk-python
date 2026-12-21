@@ -1684,10 +1684,11 @@ class ResolveStreamFlush(google.protobuf.message.Message):
     def flushed(self) -> global___StreamFlushed: ...
     @property
     def failed(self) -> temporalio.api.failure.v1.message_pb2.Failure:
-        """An append of the Stream that no earlier `FlushStream` result reported was refused. The
-        failure is the first such refusal. It has an `ApplicationFailureInfo` with type
-        `stream_<reason>` (such as `stream_fenced`), and `non_retryable` is set unless the reason
-        is `STORE_UNAVAILABLE`. Its details are one `binary/protobuf` payload holding a
+        """The first refusal among the appends that this `FlushStream` reports on. If there is
+        none, and the oldest pending append to the Stream reached the outage deadline, the
+        reason is `STORE_UNAVAILABLE`. The failure has an `ApplicationFailureInfo` with type
+        `stream_<reason>` (such as `stream_fenced`), and `non_retryable` is set unless the
+        reason is `STORE_UNAVAILABLE`. Its details are one `binary/protobuf` payload holding a
         `temporalio.api.stream.v1.StreamErrorDetails`.
         """
 

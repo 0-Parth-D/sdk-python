@@ -182,21 +182,14 @@ global___PatchedMarkerData = PatchedMarkerData
 @typing.final
 class StreamFlushMarkerData(google.protobuf.message.Message):
     """The data of a `core_stream_flush` marker. Core stores it as a JSON payload in the marker's
-    `data` detail, as it does for `LocalActivityMarkerData`, so the Temporal UI can show it. A marker
-    has one of two uses.
+    `data` detail, like `LocalActivityMarkerData`, so the Temporal UI can show it. A marker has one
+    of two uses.
 
-    * The result of one `FlushStream` command. Replay delivers the result from the marker in the
-      same activation.
-    * The state of one Stream at a Workflow Task completion, with `seq` 0. Each completion, also one
-      at the Workflow Task heartbeat or one that ends the Workflow, records one such marker for each
-      Stream whose `appended_through` rose above the last one in History, or that has appends that
-      no marker counts yet. A completion with neither for a Stream records no marker for it. Every
-      append to the Stream up to `appended_through` has a result, written or refused. The result is
-      `flushed`, with the last offset that the Store returned for an append of the run to the
-      Stream. `refusals` has the refusals that the next `FlushStream` results report.
-      `activation_index` and `activation_sub_index` are 0, and lang receives no job for the marker.
-      Replay drops the appends up to `appended_through`, and fails as nondeterministic if the last
-      replayed append to the Stream is below it.
+    * Flush result: The result of one `FlushStream` command. Replay delivers the result from the
+      marker.
+    * Watermark: The state of one Stream at a Workflow Task completion, with `seq` 0. A completion
+      records one for each Stream that has a higher watermark than History, or appends that no
+      marker counts. The result is `flushed`, and lang receives no job for the marker.
     """
 
     DESCRIPTOR: google.protobuf.descriptor.Descriptor
@@ -225,32 +218,30 @@ class StreamFlushMarkerData(google.protobuf.message.Message):
     """
     activation_sub_index: builtins.int
     """The position of this result among the Stream flush results and Local Activity resolutions of
-    its activation, counted from 0. Workflow code must receive the result at this position, live
-    and on replay, so code that races a flush and a Local Activity sees a consistent order.
+    its activation, counted from 0. Replay delivers the result at this position, so Workflow code
+    that races a flush and a Local Activity takes the same branch.
     """
     appended_through: builtins.int
-    """The `seq` of the last `AppendToStream` to this Stream issued before the flush, 0 if none.
-    Core delivers the result only once every append to the Stream up to this `seq` has a result.
-    Replay drops those appends, and fails as nondeterministic if the commands have another last
-    append.
+    """In the marker of a `FlushStream`, the `seq` of the last `AppendToStream` to the Stream before
+    it, 0 if none. Replay fails as nondeterministic if the command has another last append. In a
+    marker with `seq` 0, the watermark of the Stream. With a `flushed` result, every append to the
+    Stream up to this `seq` has a result, and replay skips those appends.
     """
     count: builtins.int
-    """The number of appends to the Stream that the marker covers and no earlier marker covers. A
-    marker of a `FlushStream` covers the appends up to `appended_through`. A marker with `seq` 0
-    covers the appends that Workflow code issued before its Workflow Task completion. Replay fails
-    as nondeterministic if the replayed Workflow code issues another number of those appends. Core
-    always sets it, and replay checks it only in a marker that has it.
+    """The number of appends to the Stream that no earlier marker counts: those up to
+    `appended_through` in the marker of a `FlushStream`, and those before the completion in a
+    marker with `seq` 0. Replay fails as nondeterministic if Workflow code issues another number.
     """
     seq_hash: builtins.bytes
-    """A hash of the `seq` of each append that `count` counts, in the order Workflow code issued
-    them: 64-bit FNV-1a over the 4 little-endian bytes of each `seq`, as 8 bytes with the most
-    significant first. Replay fails as nondeterministic if the replayed Workflow code sent other
-    appends to the Stream. Core always sets it, and replay checks it only when it isn't empty. A
-    marker whose hash has another size doesn't decode, and fails the Workflow Task.
+    """A hash of the `seq` of each append that `count` counts, in issue order: 64-bit FNV-1a over the
+    4 little-endian bytes of each `seq`, stored as 8 bytes with the most significant first.
+    Replay fails as nondeterministic if Workflow code sent other appends to the Stream.
     """
     @property
     def flushed(self) -> global___StreamFlushOffset:
-        """The offset that the flush returned, empty if it returned none."""
+        """The last offset that the Store returned for an append of the run to the Stream, empty if it
+        returned none.
+        """
 
     @property
     def failure(self) -> global___StreamFailure: ...
@@ -260,10 +251,8 @@ class StreamFlushMarkerData(google.protobuf.message.Message):
     ) -> google.protobuf.internal.containers.RepeatedCompositeFieldContainer[
         global___StreamRefusal
     ]:
-        """In a marker with `seq` 0, the first refusal among the appends of each `FlushStream` with no
-        delivered result, and among the appends after the last `FlushStream`, in the order of their
-        appends. Replay restores them, so a later `FlushStream` reports each one and no Worker sends
-        a refused append again.
+        """In a marker with `seq` 0, the first refusal that no `FlushStream` reported, if there is one.
+        Replay restores it, so the next `FlushStream` reports it.
         """
 
     def __init__(

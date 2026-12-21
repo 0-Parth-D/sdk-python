@@ -39,7 +39,8 @@ class StreamStore(ABC):
     and pick a long-enough retention.
 
     Raise :py:class:`temporalio.streams.StreamError` for Store errors. The SDK
-    turns any other exception into a ``STORE_UNAVAILABLE`` error.
+    turns any other exception into a ``STORE_UNAVAILABLE`` error, except in an
+    append of Workflow code (see :py:meth:`append_records`).
 
     Each method that takes a request also gets a :py:class:`StreamStoreCallContext`
     with what the call carries besides it, such as its ``rpc_metadata``.
@@ -121,7 +122,9 @@ class StreamStore(ABC):
         * Refusal: raise the refusal for one call, and go on with the calls after it.
         * Outage: keep the waiting calls and retry them, so that they stay pending
           until the Store answers. If the Store gave up instead, the later calls
-          could reach the Stream first.
+          could reach the Stream first. So Workflow code gets ``STORE_CORRUPT``
+          for an append that raises ``STORE_UNAVAILABLE`` or an exception that
+          isn't a :py:class:`temporalio.streams.StreamError`.
         * Drop: if the SDK cancels a call, don't write it, unless the request for it
           already went out. When the SDK drops several calls, it cancels the newest
           call first, so the Store doesn't write a later call without the earlier
@@ -207,12 +210,12 @@ class WorkflowStreamStoreConfig:
     appends wait for it.
 
     SDK Core makes the Store calls of Workflow code. It calls the Store for each
-    append at once, and the Store retries an append through an outage. A flush
-    reports the appends before it once each has a result. If the oldest pending
-    append of the flush's Stream has been the oldest for :py:attr:`outage_deadline`
-    with no result, Core drops the pending appends to that Stream, and the flush
-    raises ``STORE_UNAVAILABLE``. With no flush waiting, the appends wait for the
-    Store as long as it takes.
+    append immediately, and the Store retries an append through an outage. Core
+    keeps each pending append until the Store returns its result, and drops the
+    ones still pending when the Workflow ends. A flush returns once each append
+    before it has a result. If the oldest pending append of the flush's Stream has
+    been the oldest for :py:attr:`outage_deadline`, the flush raises
+    ``STORE_UNAVAILABLE``, and the appends stay pending.
 
     Client and Activity code don't use this config. Their appends wait for the Store
     until it answers, and a caller stops the wait when it cancels the flush.
@@ -225,21 +228,20 @@ class WorkflowStreamStoreConfig:
     """
 
     outage_deadline: timedelta = timedelta(minutes=1)
-    """How long a flush waits for the oldest pending append of its Stream to get a
-    result. An append becomes the oldest at its call if no earlier append of the run
-    to the Stream is pending, or else once the last earlier one has a result. So a
-    slow Store that makes progress doesn't hit it. Must be at least 1 millisecond.
-
-    After the outage, the later appends of the Stream also fail with
-    ``STORE_UNAVAILABLE``, with no Store call, until a Workflow Task starts after
-    History has the result of each earlier append.
+    """How long the oldest pending append of a Stream can stay the oldest before a
+    flush that waits for it raises ``STORE_UNAVAILABLE``. An append becomes the
+    oldest at its call if no earlier append of the run to the Stream is pending, or
+    else once the last earlier one has a result. So a slow Store that makes progress
+    doesn't hit it. Must be at least 1 millisecond.
     """
 
     max_pending_append_bytes: int = 64 * 1024 * 1024
     """Most bytes of Records that a Workflow run can have in appends to the Store
-    that have no result yet. An append that would go over it gets no Store call and
-    fails with ``STORE_UNAVAILABLE``, and the next flush raises it. With no append
-    pending, any append gets its Store call. Must be at least one.
+    that have no result yet. If other appends to the Store are pending and new ones
+    would pass the limit, Core holds the new ones and keeps the Workflow Task open
+    until they fit. If they don't fit by the Workflow Task heartbeat, Core fails the
+    Workflow Task, and Workflow code gets no error. A run with no other pending
+    append to the Store can append past the limit. Must be at least one.
     """
 
     def __post_init__(self) -> None:

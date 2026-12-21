@@ -72,14 +72,19 @@ already made when only its answer got lost.
 ## Workflow calls
 
 - Appends are at-least-once. A Workflow Task retry can write its appends again, as a
-  later attempt of the same Producer.
-- Core calls the Store for each append at once and keeps the Workflow Task open until
-  each one has a result. A refused append fails no Workflow Task. Only the next flush
-  of its Stream raises the refusal.
-- A flush raises `STORE_UNAVAILABLE` when the Store hasn't answered the oldest
-  pending append of its Stream within the `outage_deadline` of
-  `WorkflowStreamStoreConfig`, or when an append would pass its
-  `max_pending_append_bytes`. After an outage, Core drops the pending appends.
+  later attempt of the same Producer. After an eviction, the next Workflow Task sends
+  the appends that have no result again, with the request ids of their first calls.
+- Core calls the Store for each append immediately. A pending append doesn't hold the
+  Workflow Task, and a refused append fails no Workflow Task. Only the next flush of
+  its Stream raises the refusal.
+- A flush keeps the Workflow Task open until each append before it has a result. It
+  raises `STORE_UNAVAILABLE` when the oldest pending append of its Stream has been the
+  oldest for the `outage_deadline` of `WorkflowStreamStoreConfig`. The appends stay
+  pending, so retry with another flush after a Timer, not with another append.
+- If other appends to a Store are pending and new ones would pass its
+  `max_pending_append_bytes`, Core holds the new ones and keeps the Workflow Task
+  open. If they don't fit by the Workflow Task heartbeat, Core fails the Workflow
+  Task, and Workflow code gets no error.
 - A Store outage during a create or a describe raises a `RuntimeError`, and a call
   with no Store to go to raises a `ValueError`. Like any other error of Workflow code,
   they fail the Workflow Task unless Workflow code catches them or the Workflow's
@@ -87,6 +92,5 @@ already made when only its answer got lost.
   reaches Workflow code as it is.
 - Core has no command for create and describe, so they run as Local Activities and
   pass through Worker interceptors.
-- Flush before the Workflow completes. When the Workflow completes, Core waits for
-  the appends that have no result until the Workflow Task heartbeats, and then drops
-  them.
+- Flush before the Workflow completes. Core sends the command that ends the Workflow
+  immediately, and drops the appends that have no result.

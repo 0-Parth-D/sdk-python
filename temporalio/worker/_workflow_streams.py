@@ -3,16 +3,16 @@
 Workflow code must do the same thing each time it replays, but a Store call is I/O
 whose answer can change. So Workflow code never calls a Store itself:
 
-* An append is a command with no result. Core calls the Store for it at once, and
-  keeps the Workflow Task open until it has a result. History only gets how far
+* An append is a command with no result. Core calls the Store for it immediately,
+  and a pending append doesn't hold the Workflow Task. History only gets how far
   the appends of each Stream have results, in a ``core_stream_flush`` marker with
   ``seq`` 0. A long series of appends with no await goes to Core before the
   activation completes, so the Store gets the first ones while Workflow code runs.
-* A flush is a command too. Core answers it once each append before it has a
-  result, and records the answer in a ``core_stream_flush`` marker in History.
-  Only a flush reports a refused append, and a refusal fails no Workflow Task.
-  A replay takes the answer from the marker and doesn't call the Store, so it
-  writes nothing.
+* A flush is a command too. Core resolves it once each append before it has a
+  result, or with ``STORE_UNAVAILABLE`` at an outage, and records the result in a
+  ``core_stream_flush`` marker in History. Only a flush reports a refused append,
+  and a refusal fails no Workflow Task. A replay takes the result from the marker
+  and doesn't call the Store, so it writes nothing.
 * Core has no command for create and describe, so they run as Local Activities of
   the SDK. History records their results as it does for any Local Activity.
 

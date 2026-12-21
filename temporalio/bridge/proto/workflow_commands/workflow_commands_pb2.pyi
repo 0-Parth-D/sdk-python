@@ -1969,58 +1969,31 @@ global___RequestCancelNexusOperation = RequestCancelNexusOperation
 @typing.final
 class AppendToStream(google.protobuf.message.Message):
     """Appends Records to a Stream. The command adds nothing to History, and lang receives no job for
-    it. Core calls the Store for the append immediately, in command order, without waiting for the
-    earlier calls, and the Store writes the calls for one Stream in the order of the calls. Only a
-    `FlushStream` tells Workflow code whether the appends before it were written.
+    it. Core calls the Store for the append immediately, in command order, and doesn't wait for the
+    result. Only a `FlushStream` tells Workflow code whether the earlier appends were written.
 
-    * Store: A `stream` with an empty Store name uses the Stream runtime the Worker registered under
-      the empty name. If there is none, the Workflow Task fails.
-    * Chunking: In a run with Workflow Task chunking on, the command fails the Workflow Task, also
-      in replay. A run keeps the mode of its first completed Workflow Task. It has chunking off when
-      a Core built with the `disable_workflow_task_chunking` feature completes that Workflow Task on
-      a server that supports SDK metadata.
-    * Early hand-off: Lang may send Stream commands to Core before it completes the activation, with
-      the Worker's `submit_stream_commands` call, so the Store receives the appends of a long series
-      while Workflow code runs. Lang sends each command once, in that call or in the completion, in
-      the order that Workflow code issued it, and History doesn't change. Lang doesn't make the call
-      in replay. If Core rejects a command from the call, it drops that command and every later one
-      of the activation, and the completion fails the Workflow Task.
-    * Workflow Task: Core reports a normal completion only once every append has a result. If an
-      append is still pending at the Workflow Task heartbeat, Core completes the Workflow Task and
-      forces a new one, as for a running Local Activity. The new Workflow Task waits for the appends
-      that have no result, also through a Store outage. The Store retries an append through an
-      outage. Core gives up on a Stream only if a `FlushStream` waits for one of its pending appends,
-      and the oldest pending append has been the oldest for the outage deadline in the Worker's
-      Stream settings with no result. Each append to the Stream that has no result then fails with
-      `StoreUnavailable`. After that, Core refuses each new append to the Stream with
-      `StoreUnavailable`, and doesn't call the Store, until History has the result of every earlier
-      append to it. A refusal doesn't fail the Workflow Task. The next `FlushStream` of the Stream
-      reports it, and Core logs it if no `FlushStream` waits for it.
-    * Producer: The run's Workflow Producer writes the Records, and the Workflow Task that issued the
-      append identifies the Producer. All attempts of that Workflow Task share one Producer, and a
-      later attempt sorts after an earlier one. A retry writes the appends again with its own
-      attempt, so readers can tell which attempt wrote a Record. A fencing Store refuses an earlier
-      attempt once a later one has written.
-    * Request ids: The Store retries a request that has no response with the same request id, so it
-      can recognize the retry and not write a second copy. A Store remembers the request ids of an
-      attempt, so it writes an append once, even if a later Worker sends it again.
-    * Replay: Core doesn't call the Store. History records, per Stream, the `seq` up to which every
-      append has a result, and Core drops a replayed append up to that `seq`. Once replay ends, Core
-      sends each replayed append above it to the Store, with the attempt of the Workflow Task that
-      issued it and the same request id. So the Store doesn't write again what an earlier Worker
-      wrote. History also records the refusals that the next `FlushStream` results report, so no
-      Worker sends a refused append again. Each marker counts the appends to its Stream that it
-      covers, and records a hash of their `seq`s. Replay fails as nondeterministic if the count of a
-      marker differs, as when changed Workflow code adds or removes an append, or if its hash
-      differs, as when the code sends an append to another Stream, with or without a result. Replay
-      also fails if History has a `seq` for a Stream above the last replayed append to it. Replay
-      doesn't check the Records of an append.
-    * End of Workflow: The command that ends the Workflow waits for the appends before it, as the
-      completion of any other Workflow Task does, but only until the heartbeat. Core then stops the
-      run's appends and completes the Workflow Task with that command, as it gives up a running
-      Local Activity. The appends that have no result when the Workflow ends may be missing from the
-      Stream, and the markers of that completion show which appends have one. Workflow code that
-      needs its last appends issues a `FlushStream` and waits for its result before it ends.
+    * Store: An empty Store name in `stream` selects the Stream runtime that the Worker registered
+      under the empty name. The Workflow Task fails if the Worker has no runtime for the Store.
+    * Chunking: The command fails the Workflow Task in a run with Workflow Task chunking on.
+    * Early hand-off: Lang can send the command with the Worker's `submit_stream_commands` call
+      before it completes the activation. Lang sends each command once, and not in replay.
+    * Workflow Task: A pending append doesn't hold the Workflow Task. The Store retries it through
+      an outage, and Core keeps it until the Store responds. A refusal doesn't fail the Workflow
+      Task, and the next `FlushStream` of the Stream reports it.
+    * Pending limit: If the run has other pending appends to the Store, and the new appends would
+      pass the Worker's `max_pending_append_bytes`, Core holds the new appends and keeps the
+      Workflow Task open. If they don't fit by the Workflow Task heartbeat, Core sends none of them
+      and fails the Workflow Task with
+      `WORKFLOW_TASK_FAILED_CAUSE_PENDING_STREAM_APPENDS_LIMIT_EXCEEDED`.
+    * Producer: The Workflow Task that issued the append identifies the Producer of its Records. A
+      retry of the Workflow Task writes the appends again with its own attempt.
+    * Replay: Core doesn't call the Store. It skips each replayed append that has a result in
+      History. Once replay ends, it sends the other appends with the attempt of the Workflow Task
+      that issued them, so their request ids don't change. Replay fails as nondeterministic if
+      Workflow code added, removed or moved an append. It doesn't check the Records.
+    * End of Workflow: Core doesn't wait for pending appends before it sends the command that ends
+      the Workflow, so their Records may be missing from the Stream. Workflow code that needs them
+      waits for a `FlushStream` first.
     """
 
     DESCRIPTOR: google.protobuf.descriptor.Descriptor
@@ -2065,23 +2038,23 @@ global___AppendToStream = AppendToStream
 
 @typing.final
 class FlushStream(google.protobuf.message.Message):
-    """Waits until the Store has written or refused every `AppendToStream` of the Stream before this
-    command. The result comes in a `ResolveStreamFlush` job, in a later activation, and a
-    `core_stream_flush` marker records it, so replay delivers it with no Store call. After a
-    completion at the Workflow Task heartbeat, the result comes in a later Workflow Task.
+    """Waits until the Store has written or refused every earlier `AppendToStream` to the Stream. The
+    result comes in a `ResolveStreamFlush` job in a later activation, and a `core_stream_flush`
+    marker records it. A pending `FlushStream` holds the Workflow Task like a running Local
+    Activity.
 
-    * Chunking: In a run with Workflow Task chunking on, the command fails the Workflow Task, as
-      `AppendToStream` does.
-    * Result: It fails with the first refusal among the appends to the Stream between the previous
-      `FlushStream` of that Stream and this one. Otherwise it succeeds, also when it covers no
-      append, with the last offset that the Store returned for an append of the run to the Stream,
-      empty if it returned none. A `StoreUnavailable` failure doesn't say that the Records are
-      absent, since the Store can have written a request before Core gave up on it.
-    * Replay: The result is delivered in the same activation, at the same position, as in the
-      original run. A `FlushStream` for another Stream or Store than History records, or with
-      another last append to its Stream before it, is a nondeterminism error.
-    * End of Workflow: A result that isn't delivered when the Workflow ends is dropped, with the
-      refusal that it would have reported. Core logs that refusal.
+    * Chunking: The command fails the Workflow Task in a run with Workflow Task chunking on.
+    * Result: The `FlushStream` reports on the earlier appends that no previous `FlushStream`
+      reported on. It fails with the first refusal among them. Otherwise it returns the last offset
+      that the Store returned for an append of the run to the Stream, empty if it returned none.
+    * Outage: If the oldest pending append to the Stream has been the oldest for the Worker's
+      `outage_deadline`, the `FlushStream` fails with `StoreUnavailable`, or with an earlier
+      refusal. The appends stay pending, and the next `FlushStream` reports on them again.
+    * Replay: Core delivers the result from its marker, in the same activation and at the same
+      position as in the first run. Replay fails as nondeterministic if the `FlushStream` has
+      another Stream, Store or last append than its marker.
+    * End of Workflow: Core drops a result that Workflow code hasn't received, and logs it if it is
+      a failure.
     """
 
     DESCRIPTOR: google.protobuf.descriptor.Descriptor
